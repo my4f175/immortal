@@ -66,6 +66,7 @@ class ImmortalEnv:
         self._k_step = mod.kernel("step_games_kernel", "pppppppppppi")
         self._k_rand = mod.kernel("sample_random_legal_kernel", "ppppi")
         self._k_snap = mod.kernel("snapshot_table_kernel", "pippppp")
+        self._k_inject = mod.kernel("inject_round_wall_kernel", "pipppppppppp" + "iiii")
 
         # Contiguous GPU state & output tensors
         self.states = torch.empty((self.num_envs, state_bytes), dtype=torch.uint8, device=self.device)
@@ -133,3 +134,14 @@ class ImmortalEnv:
             "pending_resp_mask": s[27], "last_discard_riichi": s[28],
             "deferred_dora": s[29], "live_left": s[30], "step_cnt": s[31],
         }
+
+    def inject_round(self, wall136, scores, kyoku: int, honba: int, kyotaku: int, b: int = 0) -> None:
+        w = torch.as_tensor(wall136, dtype=torch.uint8, device=self.device).contiguous()
+        sc = torch.as_tensor(scores, dtype=torch.int32, device=self.device).contiguous()
+        self._k_inject(
+            1, 1,
+            self.states, int(b), w, sc,
+            self._sk, self._hk, self._sv, self._hv,
+            self.legal_action_mask, self.current_player, self.done, self.scores,
+            int(kyoku), int(honba), int(kyotaku), self.round_mode_id,
+        )

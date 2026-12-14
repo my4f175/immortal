@@ -790,3 +790,107 @@ extern "C" __global__ void snapshot_table_kernel(
     out_scalars[30] = live_tiles_left(st);
     out_scalars[31] = st.step_cnt;
 }
+
+// Exact wall-injection kernel for real Tenhou replay verification (deals directly from provided wall[136]).
+extern "C" __global__ void inject_round_wall_kernel(
+    TableState*     __restrict__ states,
+    int b,
+    const uint8_t*  __restrict__ wall136,     // [136] physical tiles
+    const int32_t*  __restrict__ in_scores,   // [4]
+    const uint8_t*  __restrict__ suit_key,
+    const uint8_t*  __restrict__ honor_key,
+    const uint8_t*  __restrict__ suit_vec,
+    const uint8_t*  __restrict__ honor_vec,
+    uint8_t*        __restrict__ out_legal,   // [B, NUM_ACTIONS]
+    int8_t*         __restrict__ out_player,  // [B]
+    uint8_t*        __restrict__ out_done,    // [B]
+    int32_t*        __restrict__ out_scores,  // [B, 4]
+    int kyoku,
+    int honba,
+    int kyotaku,
+    int round_mode) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+
+    ShantenTables tbl{suit_key, honor_key, suit_vec, honor_vec};
+    TableState& st = states[b];
+    st.round_mode = (uint8_t)round_mode;
+    st.kyoku = (uint8_t)kyoku;
+    st.honba = (uint8_t)honba;
+    st.kyotaku = (uint8_t)kyotaku;
+    st.done = 0;
+    st.step_cnt = 0;
+    for (int i = 0; i < 4; ++i) {
+        st.scores[i] = in_scores[i];
+        st.ranks[i] = (uint8_t)i;
+    }
+
+    for (int i = 0; i < 136; ++i) st.wall[i] = wall136[i];
+    for (int p = 0; p < 4; ++p) {
+        for (int t = 0; t < 34; ++t) st.hands[p][t] = 0;
+        st.hand_aka[p] = 0;
+        st.meld_cnt[p] = 0;
+        st.open_meld_cnt[p] = 0;
+        st.discard_cnt[p] = 0;
+        st.riichi[p] = 0;
+        st.ippatsu[p] = 0;
+        st.furiten_temp[p] = 0;
+        st.furiten_riichi[p] = 0;
+        st.first_turn_open[p] = 1;
+        st.nagashi_ok[p] = 1;
+        st.pao_daisangen[p] = 255;
+        st.pao_daisuushii[p] = 255;
+        st.dragon_melds[p] = 0;
+        st.wind_melds[p] = 0;
+        st.wait_mask[p] = 0ULL;
+        st.river_mask[p] = 0ULL;
+        st.resp_actions[p] = 84;
+    }
+
+    st.dealer = (uint8_t)(kyoku & 3);
+    st.event_cnt = 0;
+    st.kan_cnt = 0;
+    st.kan_owner_mask = 0;
+    st.dora_cnt = 1;
+    st.deferred_dora = 0;
+    st.any_call_made = 0;
+    st.first_wind_tile = 255;
+    st.first_wind_cnt = 0;
+    st.kuikae_forbid1 = 255;
+    st.kuikae_forbid2 = 255;
+    st.pending_resp_mask = 0;
+    st.last_discard_tile = 255;
+    st.last_discard_aka = 0;
+    st.last_discard_riichi = 0;
+    st.last_discard_event = 255;
+    st.is_rinshan = 0;
+    st.is_chankan = 0;
+
+    int idx = 14;
+    for (int p_off = 0; p_off < 4; ++p_off) {
+        int p = (st.dealer + p_off) & 3;
+        for (int k = 0; k < 13; ++k) {
+            uint8_t phys = st.wall[idx++];
+            uint8_t t34 = phys >> 2;
+            st.hands[p][t34]++;
+            if (is_red_phys(phys)) st.hand_aka[p] |= (1u << red_suit_of_tile(t34));
+        }
+        st.wait_mask[p] = calc_wait_mask(tbl, st.hands[p], 4);
+    }
+
+    uint8_t dphys = st.wall[idx++];
+    uint8_t dt34 = dphys >> 2;
+    st.hands[st.dealer][dt34]++;
+    if (is_red_phys(dphys)) st.hand_aka[st.dealer] |= (1u << red_suit_of_tile(dt34));
+
+    st.live_idx = (uint8_t)idx;
+    st.turn_actor = st.dealer;
+    st.current_player = st.dealer;
+    st.last_draw_tile = dt34;
+    st.last_draw_aka = is_red_phys(dphys) ? 1 : 0;
+    st.phase = PHASE_TURN;
+
+    compute_legal_mask(st, tbl, out_legal + (size_t)b * NUM_ACTIONS);
+    out_player[b] = (int8_t)st.current_player;
+    out_done[b] = st.done;
+    for (int i = 0; i < 4; ++i) out_scores[b * 4 + i] = st.scores[i];
+}
