@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Compiled binaries & NVRTC CUDA caches
+.cache/
+*.so
+*.cubin
+*.ptx
+*.o
+
+# Generated lookup tables (regenerated in ~1.6s via immortal/tables/generate_tables.py)
+immortal/tables/*.pt
+immortal/tables/*.bin
+
+# Weights, checkpoints, and training runs (keep directory placeholders)
+weights/*
+!weights/.gitkeep
+runs/*
+!runs/.gitkeep
+
+# Logs, editors, OS
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+_refs/
