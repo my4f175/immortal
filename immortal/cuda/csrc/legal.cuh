@@ -124,44 +124,19 @@ __device__ __noinline__ bool can_player_ron(
 // Check if ankan of tile t while in Riichi is legal (does not change waits or meld structure).
 __device__ __noinline__ bool can_riichi_ankan(
     const TableState& st, const ShantenTables& tbl, int p, uint8_t t) {
-    // Must be the tile just drawn
+    // Exact Tenhou rule (matches libriichi::agari::check_ankan_after_riichi(..., strict=false)):
+    // 1. Must be the tile just drawn;
+    // 2. Cannot kan a waited tile;
+    // 3. Wait set after removing 4 copies of t must be non-empty and identical to pre-ankan wait_mask!
     if (t != st.last_draw_tile) return false;
-    // Wait mask before ankan (13-tile hand without drawn tile t) is st.wait_mask[p].
-    // After ankan, remove 4 copies of t -> hand has 3*(len_div3-1)+1 tiles.
+    if ((st.wait_mask[p] & (1ULL << t)) != 0ULL) return false;
+
     uint8_t h_after[34];
     for (int i = 0; i < 34; ++i) h_after[i] = st.hands[p][i];
     h_after[t] -= 4;
     int len_after = 4 - ((int)st.meld_cnt[p] + 1);
     uint64_t w_after = calc_wait_mask(tbl, h_after, len_after);
-    if (w_after == 0ULL || w_after != st.wait_mask[p]) return false;
-
-    // Also verify every decomposition of the winning hand for every wait tile didn't use t in a run/pair:
-    // Tenhou exact rule: the wait set stays identical AND tile t cannot be part of a shuntsu or pair
-    // in ANY valid winning decomposition of the pre-ankan 13-tile hand + wait w.
-    // Checking wait equality + verifying t was purely a triplet in pre-ankan decompositions:
-    uint8_t h_before[34];
-    for (int i = 0; i < 34; ++i) h_before[i] = st.hands[p][i];
-    h_before[t] -= 1; // 13-tile hand
-    for (int w = 0; w < 34; ++w) {
-        if ((w_after & (1ULL << w)) == 0ULL) continue;
-        h_before[w]++;
-        // If tile t is in suit s (numbered), check if removing 3 copies of t still allows ALL decompositions?
-        // Actually Tenhou forbids riichi ankan if ANY decomposition of (h_before + w) uses t as non-triplet!
-        // Equivalently, in suit s of t, check if suit(h_before+w) has any decomposition where t is NOT in kotsu!
-        if (t < 27) {
-            int base = (t / 9) * 9;
-            int local = t % 9;
-            SuitDecomp sd[8];
-            int nd = decompose_numbered_suit(h_before + base, sd);
-            for (int d = 0; d < nd; ++d) {
-                bool has_k = false;
-                for (int k = 0; k < sd[d].n_k; ++k) if (sd[d].kotsu[k] == local) has_k = true;
-                if (!has_k) { h_before[w]--; return false; }
-            }
-        }
-        h_before[w]--;
-    }
-    return true;
+    return (w_after != 0ULL && w_after == st.wait_mask[p]);
 }
 
 // Helper: can seat p discard tile t34 (red or non-red) right now?
@@ -283,7 +258,8 @@ __device__ __noinline__ void compute_legal_mask_for(
         }
 
         // Calls only on normal discard (not chankan), not in riichi, and live_tiles_left > 0
-        if (st.is_chankan == 0 && st.riichi[p] == 0 && live_tiles_left(st) > 0) {
+        bool suukaikan_pending = (st.kan_cnt == 4 && (st.kan_owner_mask & (st.kan_owner_mask - 1)) != 0);
+        if (st.is_chankan == 0 && !suukaikan_pending && st.riichi[p] == 0 && live_tiles_left(st) > 0) {
             uint8_t cnt = st.hands[p][wt];
             int rs_wt = red_suit_of_tile(wt);
             bool has_red_wt = (rs_wt >= 0) && (((st.hand_aka[p] >> rs_wt) & 1) != 0);
@@ -383,7 +359,8 @@ __device__ __noinline__ uint8_t compute_pending_responses(
         int p = (st.turn_actor + off) & 3;
         compute_legal_mask_for(st, tbl, p, PHASE_RESPONSE, m);
         bool any = (m[82] != 0);
-        if (!any && st.is_chankan == 0) {
+        bool suukaikan_pending = (st.kan_cnt == 4 && (st.kan_owner_mask & (st.kan_owner_mask - 1)) != 0);
+        if (!any && st.is_chankan == 0 && !suukaikan_pending) {
             for (int a = 38; a <= 46; ++a) if (m[a]) { any = true; break; }
         }
         if (any) pending |= (uint8_t)(1u << p);

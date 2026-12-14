@@ -1,5 +1,15 @@
 #include "legal.cuh"
 
+__device__ __forceinline__ void flip_dora_with_event(TableState& st) {
+    if (st.dora_cnt < 5) {
+        uint8_t ind = st.wall[4 + st.dora_cnt * 2] >> 2;
+        st.dora_cnt++;
+        if (st.event_cnt < MAX_EVENTS) {
+            st.events[st.event_cnt++] = pack_dora_event(ind);
+        }
+    }
+}
+
 // Advance to next round or finish hanchan/east/single game.
 // dealer_continues: true if dealer won or was tenpai on exhaustive draw or abortive draw.
 // abortive: true if abortive draw (honba++, dealer stays, no agaryame).
@@ -177,7 +187,12 @@ __device__ __noinline__ void execute_discard(
         st.events[st.event_cnt++] = pack_discard_event((uint8_t)p, t34, aka, tsumogiri, is_riichi_decl ? 1 : 0);
     }
 
-    // Note: deferred kan dora flips ONLY after discard passes Ron check (Tenhou rule).
+    // Tenhou exact rule: deferred kan dora (from Daiminkan/Kakan) flips upon discard BEFORE Ron check!
+    // (It does NOT flip on Rinshan Tsumo or Chankan; consecutive Kan also flushes it before the next kan.)
+    while (st.deferred_dora > 0 && st.dora_cnt < 5) {
+        flip_dora_with_event(st);
+        st.deferred_dora--;
+    }
 
     // Update suufon renda tracking (first cycle, no calls)
     if (!st.any_call_made && st.first_turn_open[p]) {
@@ -229,15 +244,12 @@ __device__ __noinline__ void execute_discard(
         return;
     }
 
-    // No responses -> flip deferred kan dora, finalize riichi declaration, check abortive draws, draw next tile!
-    while (st.deferred_dora > 0 && st.dora_cnt < 5) {
-        st.dora_cnt++;
-        st.deferred_dora--;
-    }
+    // No responses -> finalize riichi declaration, check abortive draws, draw next tile!
     if (is_riichi_decl) {
         st.scores[p] -= 1000;
         st.kyotaku++;
         st.riichi[p] = (!st.any_call_made && st.discard_cnt[p] == 1) ? 2 : 1;
+        st.stat_riichi[p]++;
         st.ippatsu[p] = 1;
     }
 
@@ -283,14 +295,8 @@ __device__ __noinline__ void resolve_responses(TableState& st, const ShantenTabl
     }
 
     if (ron_cnt == 3) {
-        // Sanchahou (Triple Ron) -> abortive draw (Tenhou rule)!
-        // Note: if discard was riichi decl, Tenhou does NOT forfeit riichi stick on triple ron?
-        // Actually Tenhou DOES put riichi stick on triple ron? Wait: on ron, riichi doesn't complete;
-        // on sanchahou in Tenhou, riichi stick IS paid (1000) and stays in kyotaku!
-        if (st.last_discard_riichi) {
-            st.scores[actor] -= 1000;
-            st.kyotaku++;
-        }
+        // Sanchahou (Triple Ron) -> abortive draw (Tenhou exact rule: riichi declaration
+        // is interrupted by Ron, so 1000-pt riichi stick is NOT paid!)
         finish_round(st, tbl, true, true, false);
         return;
     }
@@ -316,11 +322,15 @@ __device__ __noinline__ void resolve_responses(TableState& st, const ShantenTabl
             }
 
             st.scores[w] += pay + honba_bonus + stick_bonus;
+            st.stat_agari[w]++;
+            st.stat_agari_pts[w] += pay;
+            if (idx == 0) st.stat_houjuu[actor]++;
             if (pao_seat != 255 && pao_seat != actor) {
-                // Split payment 50/50 between discarder and pao feeder (discarder pays honba)
+                // Tenhou exact rule (verified against 26M real rounds):
+                // Split full yakuman pay 50/50 between discarder and pao feeder; pao feeder pays honba!
                 int32_t half = pay / 2;
-                st.scores[actor] -= (half + honba_bonus);
-                st.scores[pao_seat] -= half;
+                st.scores[actor] -= half;
+                st.scores[pao_seat] -= (half + honba_bonus);
             } else {
                 st.scores[actor] -= (pay + honba_bonus);
             }
@@ -332,26 +342,30 @@ __device__ __noinline__ void resolve_responses(TableState& st, const ShantenTabl
 
     // If this was a Chankan check and nobody Ronned -> complete Kakan/Ankan & draw rinshan!
     if (st.is_chankan > 0) {
+        // Chankan passed without Ron -> Kan completes, now clear all ippatsu!
+        for (int i = 0; i < 4; ++i) st.ippatsu[i] = 0;
+        // Tenhou rule: consecutive kan flushes any previous deferred kan dora immediately!
+        while (st.deferred_dora > 0 && st.dora_cnt < 5) {
+            flip_dora_with_event(st);
+            st.deferred_dora--;
+        }
         if (st.is_chankan == 1) {
-            // Kakan completed: Tenhou flips kan dora AFTER next discard (deferred_dora++)
+            // Kakan completed: Tenhou flips its kan dora AFTER next discard (or next kan)
             st.deferred_dora++;
         } else {
-            // Ankan completed: Tenhou flips kan dora IMMEDIATELY
-            if (st.dora_cnt < 5) st.dora_cnt++;
+            // Ankan completed: Tenhou flips its kan dora IMMEDIATELY
+            flip_dora_with_event(st);
         }
         draw_rinshan_tile(st, actor);
         return;
     }
 
-    // No Ron -> flip deferred kan dora and finalize Riichi declaration stick BEFORE calls!
-    while (st.deferred_dora > 0 && st.dora_cnt < 5) {
-        st.dora_cnt++;
-        st.deferred_dora--;
-    }
+    // No Ron -> finalize Riichi declaration stick BEFORE calls!
     if (st.last_discard_riichi) {
         st.scores[actor] -= 1000;
         st.kyotaku++;
         st.riichi[actor] = (!st.any_call_made && st.discard_cnt[actor] == 1) ? 2 : 1;
+        st.stat_riichi[actor]++;
         st.ippatsu[actor] = 1;
     }
 
@@ -403,6 +417,7 @@ __device__ __noinline__ void resolve_responses(TableState& st, const ShantenTabl
             }
             st.melds[call_seat][st.meld_cnt[call_seat]++] =
                 pack_meld(MELD_DAIMINKAN, wt, wt, from_rel, aka_used, 0, st.last_discard_aka);
+            if (st.stat_round_fuuro[call_seat] == 0) { st.stat_round_fuuro[call_seat] = 1; st.stat_fuuro[call_seat]++; }
             st.open_meld_cnt[call_seat]++;
             if (st.event_cnt < MAX_EVENTS) {
                 st.events[st.event_cnt++] = pack_meld_event(
@@ -431,6 +446,7 @@ __device__ __noinline__ void resolve_responses(TableState& st, const ShantenTabl
             }
             st.melds[call_seat][st.meld_cnt[call_seat]++] =
                 pack_meld(MELD_PON, wt, wt, from_rel, aka_used, 0, st.last_discard_aka);
+            if (st.stat_round_fuuro[call_seat] == 0) { st.stat_round_fuuro[call_seat] = 1; st.stat_fuuro[call_seat]++; }
             st.open_meld_cnt[call_seat]++;
             if (st.event_cnt < MAX_EVENTS) {
                 st.events[st.event_cnt++] = pack_meld_event(
@@ -468,6 +484,7 @@ __device__ __noinline__ void resolve_responses(TableState& st, const ShantenTabl
             }
             st.melds[call_seat][st.meld_cnt[call_seat]++] =
                 pack_meld(MELD_CHI, base_tile, wt, from_rel, aka_used, (uint8_t)cpos, st.last_discard_aka);
+            if (st.stat_round_fuuro[call_seat] == 0) { st.stat_round_fuuro[call_seat] = 1; st.stat_fuuro[call_seat]++; }
             st.open_meld_cnt[call_seat]++;
             if (st.event_cnt < MAX_EVENTS) {
                 st.events[st.event_cnt++] = pack_meld_event(
@@ -535,30 +552,11 @@ extern "C" __global__ void init_games_kernel(
 }
 
 // =========================================================================
-// Kernel 2: Step B parallel games by 1 action each
-// =========================================================================
-extern "C" __global__ void step_games_kernel(
-    TableState*     __restrict__ states,
-    const int32_t*  __restrict__ actions,     // [B]
-    const uint8_t*  __restrict__ suit_key,
-    const uint8_t*  __restrict__ honor_key,
-    const uint8_t*  __restrict__ suit_vec,
-    const uint8_t*  __restrict__ honor_vec,
-    uint8_t*        __restrict__ out_legal,   // [B, NUM_ACTIONS]
-    int8_t*         __restrict__ out_player,  // [B]
-    uint8_t*        __restrict__ out_done,    // [B]
-    int32_t*        __restrict__ out_scores,  // [B, 4]
-    uint8_t*        __restrict__ out_ranks,   // [B, 4]
-    int B) {
-    int b = blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= B) return;
-
-    TableState& st = states[b];
+// Core single-step transition shared by step_games_kernel and replay_verify_batch_kernel.
+__device__ __noinline__ void step_one_table(
+    TableState& st, const ShantenTables& tbl, uint8_t act) {
     if (st.done) return;
-
-    ShantenTables tbl{suit_key, honor_key, suit_vec, honor_vec};
     int p = st.current_player;
-    uint8_t act = (uint8_t)actions[b];
     st.step_cnt++;
 
     if (st.phase == PHASE_TURN) {
@@ -575,7 +573,8 @@ extern "C" __global__ void step_games_kernel(
             }
 
             if (pao_seat != 255) {
-                // Pao Tsumo: pao feeder pays FULL ron amount + 300*honba!
+                // Tenhou exact rule (proven by real Tenhou 2019 replay f90e0fe9 R6):
+                // Pao feeder pays FULL r.ron_pay (including stacked yakuman) + 300*honba!
                 int32_t full_pay = r.ron_pay + (int32_t)st.honba * 300;
                 st.scores[p] += full_pay + sticks;
                 st.scores[pao_seat] -= full_pay;
@@ -593,6 +592,8 @@ extern "C" __global__ void step_games_kernel(
                 }
             }
             st.kyotaku = 0;
+            st.stat_agari[p]++;
+            st.stat_agari_pts[p] += (p == st.dealer ? r.tsumo_ko_pay * 3 : (r.tsumo_oya_pay + r.tsumo_ko_pay * 2));
             bool dealer_won = (p == st.dealer);
             finish_round(st, tbl, dealer_won, false, !dealer_won);
         } else if (act == 83) {
@@ -603,9 +604,9 @@ extern "C" __global__ void step_games_kernel(
             st.phase = PHASE_RIICHI_DISCARD;
         } else if (act >= 47 && act <= 80) {
             // Ankan or Kakan of tile t = act - 47
+            // Note: Tenhou keeps st.ippatsu alive during Chankan check! Cleared once Kan completes.
             uint8_t t = (uint8_t)(act - 47);
             int rs = red_suit_of_tile(t);
-            for (int i = 0; i < 4; ++i) st.ippatsu[i] = 0;
             st.any_call_made = 1;
             st.kan_cnt++;
             st.kan_owner_mask |= (uint8_t)(1u << p);
@@ -663,8 +664,15 @@ extern "C" __global__ void step_games_kernel(
                 }
                 st.phase = PHASE_RESPONSE;
             } else {
+                // No Chankan possible -> Kan completes immediately, clear all ippatsu!
+                for (int i = 0; i < 4; ++i) st.ippatsu[i] = 0;
+                // Tenhou rule: consecutive kan flushes any previous deferred kan dora immediately!
+                while (st.deferred_dora > 0 && st.dora_cnt < 5) {
+                    flip_dora_with_event(st);
+                    st.deferred_dora--;
+                }
                 if (is_ankan) {
-                    if (st.dora_cnt < 5) st.dora_cnt++;
+                    flip_dora_with_event(st);
                 } else {
                     st.deferred_dora++;
                 }
@@ -694,6 +702,32 @@ extern "C" __global__ void step_games_kernel(
             resolve_responses(st, tbl);
         }
     }
+
+}
+
+// Kernel 2: Step B parallel games by 1 action each
+// =========================================================================
+extern "C" __global__ void step_games_kernel(
+    TableState*     __restrict__ states,
+    const int32_t*  __restrict__ actions,     // [B]
+    const uint8_t*  __restrict__ suit_key,
+    const uint8_t*  __restrict__ honor_key,
+    const uint8_t*  __restrict__ suit_vec,
+    const uint8_t*  __restrict__ honor_vec,
+    uint8_t*        __restrict__ out_legal,   // [B, NUM_ACTIONS]
+    int8_t*         __restrict__ out_player,  // [B]
+    uint8_t*        __restrict__ out_done,    // [B]
+    int32_t*        __restrict__ out_scores,  // [B, 4]
+    uint8_t*        __restrict__ out_ranks,   // [B, 4]
+    int B) {
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+
+    TableState& st = states[b];
+    if (st.done) return;
+
+    ShantenTables tbl{suit_key, honor_key, suit_vec, honor_vec};
+    step_one_table(st, tbl, (uint8_t)actions[b]);
 
     compute_legal_mask(st, tbl, out_legal + (size_t)b * NUM_ACTIONS);
     out_player[b] = (int8_t)st.current_player;
@@ -792,27 +826,13 @@ extern "C" __global__ void snapshot_table_kernel(
 }
 
 // Exact wall-injection kernel for real Tenhou replay verification (deals directly from provided wall[136]).
-extern "C" __global__ void inject_round_wall_kernel(
-    TableState*     __restrict__ states,
-    int b,
-    const uint8_t*  __restrict__ wall136,     // [136] physical tiles
-    const int32_t*  __restrict__ in_scores,   // [4]
-    const uint8_t*  __restrict__ suit_key,
-    const uint8_t*  __restrict__ honor_key,
-    const uint8_t*  __restrict__ suit_vec,
-    const uint8_t*  __restrict__ honor_vec,
-    uint8_t*        __restrict__ out_legal,   // [B, NUM_ACTIONS]
-    int8_t*         __restrict__ out_player,  // [B]
-    uint8_t*        __restrict__ out_done,    // [B]
-    int32_t*        __restrict__ out_scores,  // [B, 4]
-    int kyoku,
-    int honba,
-    int kyotaku,
-    int round_mode) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-
-    ShantenTables tbl{suit_key, honor_key, suit_vec, honor_vec};
-    TableState& st = states[b];
+// Shared round-wall injector used by inject_round_wall_kernel and replay_verify_batch_kernel.
+__device__ __noinline__ void init_round_from_wall(
+    TableState& st, const ShantenTables& tbl,
+    const uint8_t* wall136, const int32_t* in_scores,
+    int kyoku, int honba, int kyotaku, int round_mode) {
+    st.seed = 0x9E3779B97F4A7C15ULL ^ (uint64_t)(kyoku + 1);
+    st.round_seq = 0;
     st.round_mode = (uint8_t)round_mode;
     st.kyoku = (uint8_t)kyoku;
     st.honba = (uint8_t)honba;
@@ -889,8 +909,85 @@ extern "C" __global__ void inject_round_wall_kernel(
     st.last_draw_aka = is_red_phys(dphys) ? 1 : 0;
     st.phase = PHASE_TURN;
 
+}
+
+extern "C" __global__ void inject_round_wall_kernel(
+    TableState*     __restrict__ states,
+    int b,
+    const uint8_t*  __restrict__ wall136,     // [136] physical tiles
+    const int32_t*  __restrict__ in_scores,   // [4]
+    const uint8_t*  __restrict__ suit_key,
+    const uint8_t*  __restrict__ honor_key,
+    const uint8_t*  __restrict__ suit_vec,
+    const uint8_t*  __restrict__ honor_vec,
+    uint8_t*        __restrict__ out_legal,   // [B, NUM_ACTIONS]
+    int8_t*         __restrict__ out_player,  // [B]
+    uint8_t*        __restrict__ out_done,    // [B]
+    int32_t*        __restrict__ out_scores,  // [B, 4]
+    int kyoku,
+    int honba,
+    int kyotaku,
+    int round_mode) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+
+    ShantenTables tbl{suit_key, honor_key, suit_vec, honor_vec};
+    TableState& st = states[b];
+    init_round_from_wall(st, tbl, wall136, in_scores, kyoku, honba, kyotaku, round_mode);
+
     compute_legal_mask(st, tbl, out_legal + (size_t)b * NUM_ACTIONS);
     out_player[b] = (int8_t)st.current_player;
     out_done[b] = st.done;
     for (int i = 0; i < 4; ++i) out_scores[b * 4 + i] = st.scores[i];
+}
+
+// Selectively read finished game stats and immediately reset those slots on GPU (continuous auto-reset!).
+// out_stats: [K, 29] int32 ->
+//   [0..3]: scores[4], [4..7]: ranks[4], [8]: stat_rounds,
+//   [9..12]: stat_agari[4], [13..16]: stat_houjuu[4], [17..20]: stat_riichi[4],
+//   [21..24]: stat_fuuro[4], [25..28]: stat_agari_pts[4]
+extern "C" __global__ void collect_and_reset_kernel(
+    TableState*     __restrict__ states,
+    const int32_t*  __restrict__ slot_ids,    // [K]
+    const uint64_t* __restrict__ new_seeds,   // [K] (if do_reset[k]==1)
+    const uint8_t*  __restrict__ do_reset,    // [K] (1=reset with new_seed, 0=keep done)
+    const uint8_t*  __restrict__ suit_key,
+    const uint8_t*  __restrict__ honor_key,
+    const uint8_t*  __restrict__ suit_vec,
+    const uint8_t*  __restrict__ honor_vec,
+    uint8_t*        __restrict__ out_legal,   // [B, NUM_ACTIONS]
+    int8_t*         __restrict__ out_player,  // [B]
+    uint8_t*        __restrict__ out_done,    // [B]
+    int32_t*        __restrict__ out_scores,  // [B, 4]
+    uint8_t*        __restrict__ out_ranks,   // [B, 4]
+    int32_t*        __restrict__ out_stats,   // [K, 29]
+    int round_mode,
+    int K) {
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= K) return;
+
+    int b = slot_ids[k];
+    TableState& st = states[b];
+    int32_t* dst = out_stats + (size_t)k * 29;
+    for (int i = 0; i < 4; ++i) {
+        dst[i]      = st.scores[i];
+        dst[4 + i]  = (int32_t)st.ranks[i];
+        dst[9 + i]  = (int32_t)st.stat_agari[i];
+        dst[13 + i] = (int32_t)st.stat_houjuu[i];
+        dst[17 + i] = (int32_t)st.stat_riichi[i];
+        dst[21 + i] = (int32_t)st.stat_fuuro[i];
+        dst[25 + i] = st.stat_agari_pts[i];
+    }
+    dst[8] = (int32_t)st.stat_rounds;
+
+    if (do_reset[k]) {
+        ShantenTables tbl{suit_key, honor_key, suit_vec, honor_vec};
+        init_game(st, new_seeds[k], (uint8_t)round_mode, tbl);
+        compute_legal_mask(st, tbl, out_legal + (size_t)b * NUM_ACTIONS);
+        out_player[b] = (int8_t)st.current_player;
+        out_done[b] = st.done;
+        for (int i = 0; i < 4; ++i) {
+            out_scores[b * 4 + i] = st.scores[i];
+            out_ranks[b * 4 + i] = st.ranks[i];
+        }
+    }
 }

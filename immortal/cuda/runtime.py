@@ -88,9 +88,10 @@ def _get_sm_arch() -> str:
 class CudaKernel:
     """Thin callable wrapper around a compiled CUfunction."""
 
-    def __init__(self, ext, fn_handle: int, name: str, arg_spec: str):
+    def __init__(self, ext, fn_handle: int, name: str, arg_spec: str, mod=None):
         self._ext = ext
         self._fn = fn_handle
+        self._mod = mod
         self.name = name
         self.arg_spec = arg_spec
 
@@ -179,7 +180,7 @@ class CudaModule:
     def kernel(self, func_name: str, arg_spec: str) -> CudaKernel:
         if func_name not in self._kernels:
             fn = self._ext.get_function(self._handle, func_name)
-            self._kernels[func_name] = CudaKernel(self._ext, fn, func_name, arg_spec)
+            self._kernels[func_name] = CudaKernel(self._ext, fn, func_name, arg_spec, mod=self)
         return self._kernels[func_name]
 
     def __del__(self):

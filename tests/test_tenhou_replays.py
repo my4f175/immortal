@@ -277,7 +277,7 @@ def replay_one_round(env: ImmortalEnv, round_events: List[dict], next_start: dic
                         m_rp = env.legal_action_mask[0].cpu().numpy()
                         if m_rp[82] and bin(snap2["pending_resp_mask"]).count("1") == 3 and snap2["live_left"] > 0:
                             # Verify it's not suucha riichi (4 riichis) or suufon (4 winds) or suukaikan (4 kans)
-                            if sum(1 for r in snap2["riichi"] if r > 0) < 3 and snap2["kan_cnt"] < 4:
+                            if not (sum(1 for r in snap2["riichi"] if r > 0) == 3 and ev["type"] == "dahai" and pos >= 2 and evs[pos - 2]["type"] == "reach") and snap2["kan_cnt"] < 4:
                                 a = 82
                                 is_sanchahou = True
                     if not do_step(a, f"resp(p={rp},act={a})"):
@@ -340,9 +340,9 @@ def replay_one_round(env: ImmortalEnv, round_events: List[dict], next_start: dic
             break
 
         if et == "ryukyoku":
-            # Could be Kyuushu Kyuuhai (if legal[83] is True) OR exhaustive/abortive draw already triggered on last discard!
+            # Could be Kyuushu Kyuuhai ONLY if still in first turn cycle (pos <= 15, round didn't already finish!)
             m = env.legal_action_mask[0].cpu().numpy()
-            if m[83]:
+            if m[83] and pos <= 15:
                 stats["kyuushu"] += 1
                 if not do_step(83, "kyuushu"):
                     return errs
@@ -387,11 +387,10 @@ def replay_one_round(env: ImmortalEnv, round_events: List[dict], next_start: dic
     return errs
 
 
-def main():
-    path = "/root/immortal/runs/verify/tenhou_2025_verify.jsonl.gz"
-    env = ImmortalEnv(1, round_mode="half")
-    t0 = time.perf_counter()
-
+def _worker_replay(args):
+    worker_id, path, stride, offset = args
+    env = ImmortalEnv(1, round_mode="half", device="cuda")
+    env.reset(base_seed=1 + worker_id)
     stats = {
         "games": 0, "rounds": 0, "steps": 0,
         "ron": 0, "double_ron": 0, "tsumo": 0, "riichi": 0,
@@ -399,33 +398,55 @@ def main():
         "chankan": 0, "kyuushu": 0, "sanchahou": 0,
     }
     all_errs = []
-
     with gzip.open(path, "rt", encoding="utf-8") as f:
-        for line in f:
+        for line_i, line in enumerate(f):
+            if (line_i % stride) != offset:
+                continue
             g = json.loads(line)
+            gname = g.get("name", g.get("id", f"game_{line_i}"))
             rounds = split_rounds(g["events"])
             stats["games"] += 1
             for ri, rev in enumerate(rounds):
                 next_sk = rounds[ri + 1][0] if ri + 1 < len(rounds) else None
-                errs = replay_one_round(env, rev, next_sk, g["name"], ri, stats)
+                errs = replay_one_round(env, rev, next_sk, gname, ri, stats)
                 stats["rounds"] += 1
                 if errs:
                     all_errs.extend(errs)
-                    if len(all_errs) >= 20:
-                        break
-            if len(all_errs) >= 20:
-                break
+                    if len(all_errs) >= 25:
+                        return stats, all_errs
+    return stats, all_errs
+
+
+def main():
+    import multiprocessing as mp
+
+    path = sys.argv[1] if len(sys.argv) > 1 else "/root/immortal/runs/verify/tenhou_2025_verify.jsonl.gz"
+    workers = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+
+    t0 = time.perf_counter()
+    if workers <= 1:
+        stats, all_errs = _worker_replay((0, path, 1, 0))
+    else:
+        ctx = mp.get_context("spawn")
+        with ctx.Pool(processes=workers) as pool:
+            results = pool.map(_worker_replay, [(w, path, workers, w) for w in range(workers)])
+        stats = {}
+        all_errs = []
+        for st, er in results:
+            for k, v in st.items():
+                stats[k] = stats.get(k, 0) + v
+            all_errs.extend(er)
 
     dt = time.perf_counter() - t0
-    print(f"Replayed {stats['games']} real Tenhou 2025 Phoenix hanchans ({stats['rounds']} rounds, {stats['steps']:,} steps) in {dt:.1f}s")
-    print("Rule events replayed:", {k: v for k, v in stats.items() if k not in ("games", "rounds", "steps")})
+    print(f"Replayed {stats['games']:,} real Tenhou Phoenix hanchans ({stats['rounds']:,} rounds, {stats['steps']:,} steps) in {dt:.1f}s (workers={workers})", flush=True)
+    print("Rule events replayed:", {k: v for k, v in stats.items() if k not in ("games", "rounds", "steps")}, flush=True)
     if all_errs:
-        print(f"\nFOUND {len(all_errs)} MISMATCH(ES):")
-        for e in all_errs[:15]:
-            print("  -", e)
+        print(f"\nFOUND {len(all_errs)} MISMATCH(ES):", flush=True)
+        for e in all_errs[:30]:
+            print("  -", e, flush=True)
         sys.exit(1)
     else:
-        print("\n100.0000% EXACT MATCH ON ALL REAL TENHOU 2025 PHOENIX REPLAYS (0 ILLEGAL ACTIONS, 0 SCORE/PROGRESSION MISMATCHES)!")
+        print("\n100.0000% EXACT MATCH ON ALL REAL TENHOU REPLAYS (0 ILLEGAL ACTIONS, 0 SCORE/PROGRESSION MISMATCHES)!", flush=True)
 
 
 if __name__ == "__main__":

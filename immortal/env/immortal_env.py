@@ -67,6 +67,7 @@ class ImmortalEnv:
         self._k_rand = mod.kernel("sample_random_legal_kernel", "ppppi")
         self._k_snap = mod.kernel("snapshot_table_kernel", "pippppp")
         self._k_inject = mod.kernel("inject_round_wall_kernel", "pipppppppppp" + "iiii")
+        self._k_reset_sel = mod.kernel("collect_and_reset_kernel", "p" * 14 + "ii")
 
         # Contiguous GPU state & output tensors
         self.states = torch.empty((self.num_envs, state_bytes), dtype=torch.uint8, device=self.device)
@@ -145,3 +146,28 @@ class ImmortalEnv:
             self.legal_action_mask, self.current_player, self.done, self.scores,
             int(kyoku), int(honba), int(kyotaku), self.round_mode_id,
         )
+
+    def collect_and_reset(
+        self,
+        slot_ids: torch.Tensor,
+        new_seeds: torch.Tensor,
+        do_reset: torch.Tensor,
+    ) -> torch.Tensor:
+        """Collect exact 29-int stats for finished slots and selectively reset them on GPU."""
+        K = int(slot_ids.numel())
+        out_stats = torch.empty((K, 29), dtype=torch.int32, device=self.device)
+        if K == 0:
+            return out_stats
+        grid = (K + 127) // 128
+        self._k_reset_sel(
+            grid, 128,
+            self.states,
+            slot_ids.to(device=self.device, dtype=torch.int32).contiguous(),
+            new_seeds.to(device=self.device, dtype=torch.int64).contiguous(),
+            do_reset.to(device=self.device, dtype=torch.uint8).contiguous(),
+            self._sk, self._hk, self._sv, self._hv,
+            self.legal_action_mask, self.current_player, self.done, self.scores, self.ranks,
+            out_stats,
+            self.round_mode_id, K,
+        )
+        return out_stats

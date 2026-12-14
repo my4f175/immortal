@@ -106,6 +106,10 @@ __device__ __forceinline__ uint32_t pack_meld_event(
          | (((uint32_t)link_idx & 255u) << 24);
 }
 
+__device__ __forceinline__ uint32_t pack_dora_event(uint8_t tile) {
+    return 2u | (((uint32_t)tile & 63u) << 4) | (255u << 24);
+}
+
 __device__ __forceinline__ bool is_red_phys(uint8_t phys) {
     return (phys == 16 || phys == 52 || phys == 88);
 }
@@ -197,7 +201,13 @@ struct alignas(8) TableState {
     uint8_t  round_mode;        // 0=single, 1=east (tonpuu), 2=half (hanchan)
     uint8_t  done;              // 0 or 1
     uint8_t  ranks[4];          // Final rank 0..3 (valid when done==1)
-    uint8_t  _pad[3];
+    uint8_t  stat_round_fuuro[4]; // 1 if seat made an open call this round
+    uint16_t stat_rounds;
+    uint16_t stat_agari[4];
+    uint16_t stat_houjuu[4];
+    uint16_t stat_riichi[4];
+    uint16_t stat_fuuro[4];
+    int32_t  stat_agari_pts[4];
 };
 
 __device__ __forceinline__ int live_tiles_left(const TableState& st) {
@@ -258,6 +268,8 @@ __device__ __noinline__ void init_round(TableState& st, const ShantenTables& tbl
         st.resp_actions[p] = 84;
     }
 
+    st.stat_rounds++;
+    for (int p = 0; p < 4; ++p) st.stat_round_fuuro[p] = 0;
     st.dealer = st.kyoku & 3;
     st.event_cnt = 0;
     st.kan_cnt = 0;
@@ -313,9 +325,15 @@ __device__ __forceinline__ void init_game(TableState& st, uint64_t seed, uint8_t
     st.honba = 0;
     st.kyotaku = 0;
     st.done = 0;
+    st.stat_rounds = 0;
     for (int i = 0; i < 4; ++i) {
         st.scores[i] = 25000;
         st.ranks[i] = (uint8_t)i;
+        st.stat_agari[i] = 0;
+        st.stat_houjuu[i] = 0;
+        st.stat_riichi[i] = 0;
+        st.stat_fuuro[i] = 0;
+        st.stat_agari_pts[i] = 0;
     }
     init_round(st, tbl);
 }
