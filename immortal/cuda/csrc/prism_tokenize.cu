@@ -382,912 +382,820 @@ __device__ __noinline__ void project_tenpai_waits(
 }
 
 // =========================================================================
-// Main GPU Kernel: Tokenize B active ImmortalEnv tables into Epsilon-Prism v2 tensors!
-// =========================================================================
-extern "C" __global__ void prism_tokenize_kernel(
+// Main GPU Kernel (Warp-Parallel: grid=M, block=32 -> 1 warp per active table!).
+// Thread 0 writes fixed round/seat/tile/event tokens + builds lightweight transition job list in SMEM;
+// ALL 32 threads parallelize the heavy per-transition shanten/ukeire/WaitProjection math across all 128 SMs!
+// Also accepts optional `env_ids` (if use_env_ids != 0, row r processes table env_ids[r]).
+
+struct TransJob {
+    uint8_t is_term;
+    uint8_t act_type;
+    int8_t  main_pt;
+    uint8_t tile_sel;
+    int8_t  call_disc_pt;
+    uint8_t call_disc_aka;
+    int8_t  source_rel;
+    uint8_t tr_riichi_state;
+    uint8_t declares_riichi;
+    uint8_t amcnt;
+    uint8_t aomcnt;
+    uint8_t a_aka;
+    uint8_t is_ron_win;
+    uint8_t win_aka;
+    uint8_t is_kyuushu;
+    int8_t  dama_job_idx; // for RIICHI_DAHAI: index of paired DAHAI job so we compute RiichiExact!
+    int8_t  action_idx;   // owning action index in 0..PRISM_MAX_A-1
+    uint8_t ah[34];
+    uint32_t amelds[4];
+};
+
+extern "C" __global__ void prism_tokenize_warp_kernel(
     const TableState* __restrict__ states,
-    const uint8_t*    __restrict__ legal_masks,    // [B, 85]
+    const uint8_t*    __restrict__ legal_masks,    // [B_env, 85]
+    const int32_t*    __restrict__ env_ids,        // [M] table indices to tokenize
     const uint8_t*    __restrict__ suit_key,
     const uint8_t*    __restrict__ honor_key,
     const uint8_t*    __restrict__ suit_vec,
     const uint8_t*    __restrict__ honor_vec,
-    // Outputs (zeroed by caller or written per-row):
-    uint8_t*          __restrict__ round_cat,      // [B, 1, 21]
-    float*            __restrict__ round_sca,      // [B, 1, 1]
-    uint8_t*          __restrict__ seat_cat,       // [B, 4, 21]
-    float*            __restrict__ seat_sca,       // [B, 4, 2]
-    uint8_t*          __restrict__ tile_cat,       // [B, 34, 18]
-    uint8_t*          __restrict__ event_cat,      // [B, PRISM_MAX_E, 12]
-    float*            __restrict__ event_sca,      // [B, PRISM_MAX_E, 1]
-    uint8_t*          __restrict__ token_mask,     // [B, 39 + PRISM_MAX_E]
-    uint8_t*          __restrict__ rel_attr,       // [B, 39 + PRISM_MAX_E, 9]
-    uint8_t*          __restrict__ trans_cat,      // [B, PRISM_MAX_T, 18]
-    float*            __restrict__ trans_sca,      // [B, PRISM_MAX_T, 6]
-    float*            __restrict__ discard_exact,  // [B, PRISM_MAX_T, 8]
-    int64_t*          __restrict__ trans_codes,    // [B, PRISM_MAX_T, 39]
-    uint8_t*          __restrict__ action_valid,   // [B, PRISM_MAX_A]
-    int64_t*          __restrict__ action_role,    // [B, PRISM_MAX_A]
-    int64_t*          __restrict__ action_t_start, // [B, PRISM_MAX_A]
-    int64_t*          __restrict__ action_t_cnt,   // [B, PRISM_MAX_A]
-    int64_t*          __restrict__ action_base,    // [B, PRISM_MAX_A]
-    float*            __restrict__ action_exact,   // [B, PRISM_MAX_A, 10]
-    int32_t*          __restrict__ action_env_id,  // [B, PRISM_MAX_A] -> ImmortalEnv action (or 100+a for RIICHI_DAHAI(a))
-    int32_t*          __restrict__ batch_maxes,    // [3]: max_e, max_t, max_a across batch
-    int B) {
+    // Outputs (indexed by row r in 0..M-1):
+    uint8_t*          __restrict__ round_cat,      // [M, 1, 21]
+    float*            __restrict__ round_sca,      // [M, 1, 1]
+    uint8_t*          __restrict__ seat_cat,       // [M, 4, 21]
+    float*            __restrict__ seat_sca,       // [M, 4, 2]
+    uint8_t*          __restrict__ tile_cat,       // [M, 34, 18]
+    uint8_t*          __restrict__ event_cat,      // [M, PRISM_MAX_E, 12]
+    float*            __restrict__ event_sca,      // [M, PRISM_MAX_E, 1]
+    uint8_t*          __restrict__ token_mask,     // [M, 39 + PRISM_MAX_E]
+    uint8_t*          __restrict__ rel_attr,       // [M, 39 + PRISM_MAX_E, 9]
+    uint8_t*          __restrict__ trans_cat,      // [M, PRISM_MAX_T, 18]
+    float*            __restrict__ trans_sca,      // [M, PRISM_MAX_T, 6]
+    float*            __restrict__ discard_exact,  // [M, PRISM_MAX_T, 8]
+    int64_t*          __restrict__ trans_codes,    // [M, PRISM_MAX_T, 39]
+    uint8_t*          __restrict__ action_valid,   // [M, PRISM_MAX_A]
+    int64_t*          __restrict__ action_role,    // [M, PRISM_MAX_A]
+    int64_t*          __restrict__ action_t_start, // [M, PRISM_MAX_A]
+    int64_t*          __restrict__ action_t_cnt,   // [M, PRISM_MAX_A]
+    int64_t*          __restrict__ action_base,    // [M, PRISM_MAX_A]
+    float*            __restrict__ action_exact,   // [M, PRISM_MAX_A, 10]
+    int32_t*          __restrict__ action_env_id,  // [M, PRISM_MAX_A]
+    int32_t*          __restrict__ batch_maxes,    // [3]: max_e, max_t, max_a
+    int use_env_ids,
+    int M) {
 
-    int b = blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= B) return;
+    int r = blockIdx.x;
+    int tid = threadIdx.x; // 0..31
+    if (r >= M) return;
 
-    const TableState& st = states[b];
-    if (st.done || st.phase == PHASE_DONE || st.phase == PHASE_RIICHI_DISCARD) {
-        for (int i = 0; i < 39; ++i) token_mask[(size_t)b * (39 + PRISM_MAX_E) + i] = 1;
-        return;
-    }
+    int env_b = use_env_ids ? env_ids[r] : r;
+    const TableState& st = states[env_b];
+
+    __shared__ uint8_t  s_visible[34];
+    __shared__ uint8_t  s_unseen[34];
+    __shared__ uint8_t  s_dora_t[34];
+    __shared__ uint8_t  s_owned_tot[34];
+    __shared__ uint8_t  s_p2c[34];
+    __shared__ uint8_t  s_c2p[34];
+    __shared__ uint8_t  s_unseen_aka;
+    __shared__ int      s_total_unseen;
+    __shared__ int      s_num_t;
+    __shared__ int      s_num_a;
+    __shared__ int      s_active;
+    __shared__ TransJob s_jobs[PRISM_MAX_T];
 
     ShantenTables tbl{suit_key, honor_key, suit_vec, honor_vec};
     int me = st.current_player;
-    const uint8_t* lmask = legal_masks + (size_t)b * NUM_ACTIONS;
+    const uint8_t* lmask = legal_masks + (size_t)env_b * NUM_ACTIONS;
 
-    // ---------------------------------------------------------------------
-    // 1. Visible & Unseen tile counts + Dora counts + Unseen Aka
-    // ---------------------------------------------------------------------
-    uint8_t visible[34];
-    uint8_t dora_cnt_t[34];
-    uint8_t owned_total[34];
-    for (int t = 0; t < 34; ++t) {
-        visible[t] = 0;
-        dora_cnt_t[t] = 0;
-        owned_total[t] = st.hands[me][t];
-    }
-    uint8_t seen_aka = st.hand_aka[me];
-
-    // Revealed dora indicators
-    for (int d = 0; d < st.dora_cnt; ++d) {
-        uint8_t phys = st.wall[4 + d * 2];
-        uint8_t ind = phys >> 2;
-        visible[ind]++;
-        dora_cnt_t[dora_next(ind)]++;
-        if (is_red_phys(phys)) seen_aka |= (uint8_t)(1u << red_suit_of_tile(ind));
-    }
-    // Discards & Melds of all 4 seats
-    for (int p = 0; p < 4; ++p) {
-        for (int i = 0; i < st.discard_cnt[p]; ++i) {
-            uint16_t d = st.discards[p][i];
-            if ((d >> 9) & 1) continue; // called discards are counted in melds!
-            uint8_t t = (uint8_t)(d & 63u);
-            visible[t]++;
-            if ((d >> 6) & 1) seen_aka |= (uint8_t)(1u << red_suit_of_tile(t));
-        }
-        for (int i = 0; i < st.meld_cnt[p]; ++i) {
-            uint32_t m = st.melds[p][i];
-            uint8_t mt = meld_type(m), bt = meld_base(m), ma = meld_aka_mask(m);
-            seen_aka |= ma;
-            if (mt == MELD_CHI) {
-                visible[bt]++; visible[bt + 1]++; visible[bt + 2]++;
-                if (p == me) { owned_total[bt]++; owned_total[bt + 1]++; owned_total[bt + 2]++; }
-            } else if (mt == MELD_PON) {
-                visible[bt] += 3;
-                if (p == me) owned_total[bt] += 3;
-            } else {
-                visible[bt] += 4;
-                if (p == me) owned_total[bt] += 4;
+    if (tid == 0) {
+        if (st.done || st.phase == PHASE_DONE || st.phase == PHASE_RIICHI_DISCARD) {
+            s_active = 0;
+            size_t rtb = (size_t)r * (39 + PRISM_MAX_E);
+            for (int i = 0; i < 39; ++i) token_mask[rtb + i] = 1;
+        } else {
+            s_active = 1;
+            // 1. Visible, unseen, dora, owned_total
+            uint8_t seen_aka = st.hand_aka[me];
+            for (int t = 0; t < 34; ++t) {
+                s_visible[t] = 0; s_dora_t[t] = 0; s_owned_tot[t] = st.hands[me][t];
             }
-        }
-    }
-    uint8_t unseen[34];
-    int total_unseen = 0;
-    for (int t = 0; t < 34; ++t) {
-        int u = 4 - (int)visible[t] - (int)st.hands[me][t];
-        unseen[t] = (uint8_t)(u > 0 ? u : 0);
-        total_unseen += unseen[t];
-    }
-    uint8_t unseen_aka = (uint8_t)((~seen_aka) & 7u);
+            for (int d = 0; d < st.dora_cnt; ++d) {
+                uint8_t phys = st.wall[4 + d * 2];
+                uint8_t ind = phys >> 2;
+                s_visible[ind]++;
+                s_dora_t[dora_next(ind)]++;
+                if (is_red_phys(phys)) seen_aka |= (uint8_t)(1u << red_suit_of_tile(ind));
+            }
+            for (int p = 0; p < 4; ++p) {
+                for (int i = 0; i < st.discard_cnt[p]; ++i) {
+                    uint16_t d = st.discards[p][i];
+                    if ((d >> 9) & 1) continue;
+                    uint8_t t = (uint8_t)(d & 63u);
+                    s_visible[t]++;
+                    if ((d >> 6) & 1) seen_aka |= (uint8_t)(1u << red_suit_of_tile(t));
+                }
+                for (int i = 0; i < st.meld_cnt[p]; ++i) {
+                    uint32_t m = st.melds[p][i];
+                    uint8_t mt = meld_type(m), bt = meld_base(m), ma = meld_aka_mask(m);
+                    seen_aka |= ma;
+                    if (mt == MELD_CHI) {
+                        s_visible[bt]++; s_visible[bt + 1]++; s_visible[bt + 2]++;
+                        if (p == me) { s_owned_tot[bt]++; s_owned_tot[bt + 1]++; s_owned_tot[bt + 2]++; }
+                    } else if (mt == MELD_PON) {
+                        s_visible[bt] += 3;
+                        if (p == me) s_owned_tot[bt] += 3;
+                    } else {
+                        s_visible[bt] += 4;
+                        if (p == me) s_owned_tot[bt] += 4;
+                    }
+                }
+            }
+            int tot_u = 0;
+            for (int t = 0; t < 34; ++t) {
+                int u = 4 - (int)s_visible[t] - (int)st.hands[me][t];
+                s_unseen[t] = (uint8_t)(u > 0 ? u : 0);
+                tot_u += s_unseen[t];
+            }
+            s_total_unseen = tot_u;
+            s_unseen_aka = (uint8_t)((~seen_aka) & 7u);
 
-    // ---------------------------------------------------------------------
-    // 2. SuitCanonicalizer (exact HAND -> MELDS -> INDICATORS -> EVENTS -> PHYSICAL)
-    // ---------------------------------------------------------------------
-    uint64_t hand_key[3];
-    int first_meld[3] = {9999, 9999, 9999};
-    int first_ev[3] = {9999, 9999, 9999};
-    uint64_t ind_key[3] = {0, 0, 0};
-    for (int s = 0; s < 3; ++s) {
-        uint64_t tot = 0, cnts = 0;
-        for (int n = 0; n < 9; ++n) {
-            uint64_t c = st.hands[me][s * 9 + n];
-            tot += c;
-            cnts = (cnts << 3) | c;
-        }
-        uint64_t aka = (st.hand_aka[me] >> s) & 1u;
-        hand_key[s] = (tot << 28) | (cnts << 1) | aka;
-    }
-    int n_ev = (st.event_cnt < PRISM_MAX_E) ? (int)st.event_cnt : PRISM_MAX_E;
-    for (int e = 0; e < n_ev; ++e) {
-        uint32_t ev = st.events[e];
-        uint8_t kind = (uint8_t)(ev & 3u);
-        uint8_t tile = (uint8_t)((ev >> 4) & 63u);
-        if (tile < 27) {
-            int s = tile / 9;
-            if (e < first_ev[s]) first_ev[s] = e;
-            if (kind == 1 && e < first_meld[s]) first_meld[s] = e;
-        }
-    }
-    for (int d = 0; d < st.dora_cnt; ++d) {
-        uint8_t phys = st.wall[4 + d * 2];
-        uint8_t ind = phys >> 2;
-        if (ind < 27) {
-            int s = ind / 9;
-            uint64_t code = (1ULL << 4) | (uint64_t)(ind % 9);
-            ind_key[s] |= code << (5 * (4 - d) + 1);
-            if (is_red_phys(phys)) ind_key[s] |= 1ULL;
-        }
-    }
-    int ord[3] = {0, 1, 2};
-    auto suit_less = [&](int a, int b) -> bool {
-        if (hand_key[a] != hand_key[b]) return hand_key[a] > hand_key[b];
-        if (first_meld[a] != first_meld[b]) return first_meld[a] < first_meld[b];
-        if (ind_key[a] != ind_key[b]) return ind_key[a] > ind_key[b];
-        if (first_ev[a] != first_ev[b]) return first_ev[a] < first_ev[b];
-        return a < b;
-    };
-    if (suit_less(ord[1], ord[0])) { int tmp = ord[0]; ord[0] = ord[1]; ord[1] = tmp; }
-    if (suit_less(ord[2], ord[1])) { int tmp = ord[1]; ord[1] = ord[2]; ord[2] = tmp; }
-    if (suit_less(ord[1], ord[0])) { int tmp = ord[0]; ord[0] = ord[1]; ord[1] = tmp; }
-    uint8_t canon_suit[3];
-    for (int pos = 0; pos < 3; ++pos) canon_suit[ord[pos]] = (uint8_t)pos;
+            // 2. SuitCanonicalizer
+            uint64_t hand_key[3];
+            int first_meld[3] = {9999, 9999, 9999};
+            int first_ev[3] = {9999, 9999, 9999};
+            uint64_t ind_key[3] = {0, 0, 0};
+            for (int s = 0; s < 3; ++s) {
+                uint64_t tot = 0, cnts = 0;
+                for (int n = 0; n < 9; ++n) {
+                    uint64_t c = st.hands[me][s * 9 + n];
+                    tot += c; cnts = (cnts << 3) | c;
+                }
+                uint64_t aka = (st.hand_aka[me] >> s) & 1u;
+                hand_key[s] = (tot << 28) | (cnts << 1) | aka;
+            }
+            int n_ev = (st.event_cnt < PRISM_MAX_E) ? (int)st.event_cnt : PRISM_MAX_E;
+            for (int e = 0; e < n_ev; ++e) {
+                uint32_t ev = st.events[e];
+                uint8_t kind = (uint8_t)(ev & 3u);
+                uint8_t tile = (uint8_t)((ev >> 4) & 63u);
+                if (kind < 2 && tile < 27) {
+                    int s = tile / 9;
+                    if (e < first_ev[s]) first_ev[s] = e;
+                    if (kind == 1 && e < first_meld[s]) first_meld[s] = e;
+                }
+            }
+            for (int d = 0; d < st.dora_cnt; ++d) {
+                uint8_t phys = st.wall[4 + d * 2];
+                uint8_t ind = phys >> 2;
+                if (ind < 27) {
+                    int s = ind / 9;
+                    uint64_t code = (1ULL << 4) | (uint64_t)(ind % 9);
+                    ind_key[s] |= code << (5 * (4 - d) + 1);
+                    if (is_red_phys(phys)) ind_key[s] |= 1ULL;
+                }
+            }
+            int ord[3] = {0, 1, 2};
+            auto suit_less = [&](int a, int b) -> bool {
+                if (hand_key[a] != hand_key[b]) return hand_key[a] > hand_key[b];
+                if (first_meld[a] != first_meld[b]) return first_meld[a] < first_meld[b];
+                if (ind_key[a] != ind_key[b]) return ind_key[a] > ind_key[b];
+                if (first_ev[a] != first_ev[b]) return first_ev[a] < first_ev[b];
+                return a < b;
+            };
+            if (suit_less(ord[1], ord[0])) { int tmp = ord[0]; ord[0] = ord[1]; ord[1] = tmp; }
+            if (suit_less(ord[2], ord[1])) { int tmp = ord[1]; ord[1] = ord[2]; ord[2] = tmp; }
+            if (suit_less(ord[1], ord[0])) { int tmp = ord[0]; ord[0] = ord[1]; ord[1] = tmp; }
+            uint8_t canon_suit[3];
+            for (int pos = 0; pos < 3; ++pos) canon_suit[ord[pos]] = (uint8_t)pos;
+            for (int t = 0; t < 27; ++t) {
+                uint8_t ct = (uint8_t)(canon_suit[t / 9] * 9 + (t % 9));
+                s_p2c[t] = ct; s_c2p[ct] = (uint8_t)t;
+            }
+            for (int t = 27; t < 34; ++t) { s_p2c[t] = (uint8_t)t; s_c2p[t] = (uint8_t)t; }
 
-    uint8_t p2c[34], c2p[34];
-    for (int t = 0; t < 27; ++t) {
-        uint8_t ct = (uint8_t)(canon_suit[t / 9] * 9 + (t % 9));
-        p2c[t] = ct;
-        c2p[ct] = (uint8_t)t;
-    }
-    for (int t = 27; t < 34; ++t) { p2c[t] = (uint8_t)t; c2p[t] = (uint8_t)t; }
-
-    // ---------------------------------------------------------------------
-    // 3. TileSafety + Event positions (rel seats)
-    // ---------------------------------------------------------------------
-    uint64_t river_rel[4], riichi_safe[4], this_cycle[4];
-    int riichi_ev_pos[4] = {-1, -1, -1, -1};
-    int last_disc_pos[4] = {-1, -1, -1, -1};
-    for (int s = 0; s < 4; ++s) {
-        int ap = (me + s) & 3;
-        river_rel[s] = st.river_mask[ap];
-        riichi_safe[s] = 0ULL;
-        this_cycle[s] = 0ULL;
-    }
-    // Scan events forward for riichi_safe & riichi_ev_pos & last_disc_pos
-    for (int e = 0; e < n_ev; ++e) {
-        uint32_t ev = st.events[e];
-        uint8_t kind = (uint8_t)(ev & 3u);
-        if (kind == 0) {
-            int ap = (ev >> 2) & 3;
-            int rs = (ap - me + 4) & 3;
-            uint8_t t = (uint8_t)((ev >> 4) & 63u);
-            bool is_r = ((ev >> 12) & 1u) != 0;
-            last_disc_pos[rs] = e;
+            // 3. TileSafety + Event positions
+            uint64_t river_rel[4], riichi_safe[4], this_cycle[4];
+            int riichi_ev_pos[4] = {-1, -1, -1, -1};
+            int last_disc_pos[4] = {-1, -1, -1, -1};
             for (int s = 0; s < 4; ++s) {
-                if (riichi_ev_pos[s] >= 0) riichi_safe[s] |= (1ULL << t);
+                int ap = (me + s) & 3;
+                river_rel[s] = st.river_mask[ap];
+                riichi_safe[s] = 0ULL; this_cycle[s] = 0ULL;
             }
-            if (is_r && riichi_ev_pos[rs] < 0) riichi_ev_pos[rs] = e;
-        }
-    }
-    // Scan backward for this_cycle
-    uint64_t later_mask = 0ULL;
-    int rem_seats = 0xF;
-    for (int e = n_ev - 1; e >= 0 && rem_seats != 0; --e) {
-        uint32_t ev = st.events[e];
-        if ((ev & 3u) != 0) continue;
-        int rs = (((int)((ev >> 2) & 3)) - me + 4) & 3;
-        uint8_t t = (uint8_t)((ev >> 4) & 63u);
-        if (rem_seats & (1 << rs)) {
-            this_cycle[rs] = later_mask;
-            rem_seats ^= (1 << rs);
-        }
-        later_mask |= (1ULL << t);
-    }
-    for (int s = 0; s < 4; ++s) if (rem_seats & (1 << s)) this_cycle[s] = later_mask;
+            for (int e = 0; e < n_ev; ++e) {
+                uint32_t ev = st.events[e];
+                if ((ev & 3u) == 0) {
+                    int rs = (((int)((ev >> 2) & 3u)) - me + 4) & 3;
+                    uint8_t t = (uint8_t)((ev >> 4) & 63u);
+                    bool is_r = ((ev >> 12) & 1u) != 0;
+                    last_disc_pos[rs] = e;
+                    for (int s = 0; s < 4; ++s) if (riichi_ev_pos[s] >= 0) riichi_safe[s] |= (1ULL << t);
+                    if (is_r && riichi_ev_pos[rs] < 0) riichi_ev_pos[rs] = e;
+                }
+            }
+            uint64_t later_mask = 0ULL;
+            int rem_seats = 0xF;
+            for (int e = n_ev - 1; e >= 0 && rem_seats != 0; --e) {
+                uint32_t ev = st.events[e];
+                if ((ev & 3u) != 0) continue;
+                int rs = (((int)((ev >> 2) & 3u)) - me + 4) & 3;
+                uint8_t t = (uint8_t)((ev >> 4) & 63u);
+                if (rem_seats & (1 << rs)) { this_cycle[rs] = later_mask; rem_seats ^= (1 << rs); }
+                later_mask |= (1ULL << t);
+            }
+            for (int s = 0; s < 4; ++s) if (rem_seats & (1 << s)) this_cycle[s] = later_mask;
 
-    // ---------------------------------------------------------------------
-    // 4. Current hand shape (only when 13-tile hand: PHASE_RESPONSE)
-    // ---------------------------------------------------------------------
-    bool thirteen = (st.phase == PHASE_RESPONSE);
-    uint64_t cur_waits = 0ULL, cur_ukeire = 0ULL;
-    if (thirteen) {
-        int ld3 = 4 - (int)st.meld_cnt[me];
-        int cs = calc_shanten_all(tbl, st.hands[me], ld3);
-        cur_ukeire = calc_ukeire_mask(tbl, st.hands[me], ld3, cs, owned_total);
-        cur_waits = (cs == 0) ? cur_ukeire : 0ULL;
-    }
+            // 4. Current hand shape (13-tile PHASE_RESPONSE)
+            bool thirteen = (st.phase == PHASE_RESPONSE);
+            uint64_t cur_waits = 0ULL, cur_ukeire = 0ULL;
+            if (thirteen) {
+                int ld3 = 4 - (int)st.meld_cnt[me];
+                int cs = calc_shanten_all(tbl, st.hands[me], ld3);
+                cur_ukeire = calc_ukeire_mask(tbl, st.hands[me], ld3, cs, s_owned_tot);
+                cur_waits = (cs == 0) ? cur_ukeire : 0ULL;
+            }
 
-    // ---------------------------------------------------------------------
-    // 5. Write ROUND token (token 0)
-    // ---------------------------------------------------------------------
-    size_t row_tok_base = (size_t)b * (39 + PRISM_MAX_E);
-    for (int i = 0; i < 39 + PRISM_MAX_E; ++i) token_mask[row_tok_base + i] = (i < 39 + n_ev) ? 1 : 0;
+            // 5. ROUND token
+            size_t row_tok_base = (size_t)r * (39 + PRISM_MAX_E);
+            for (int i = 0; i < 39 + n_ev; ++i) token_mask[row_tok_base + i] = 1;
 
-    uint8_t* rc = round_cat + (size_t)b * 21;
-    uint8_t dk = 1; // TURN
-    if (st.phase == PHASE_RESPONSE) dk = (st.is_chankan == 1) ? 3 : 2;
-    else if (st.phase == PHASE_POST_CALL_DISCARD) dk = 4;
+            uint8_t* rc = round_cat + (size_t)r * 21;
+            uint8_t dk = 1;
+            if (st.phase == PHASE_RESPONSE) dk = (st.is_chankan == 1) ? 3 : 2;
+            else if (st.phase == PHASE_POST_CALL_DISCARD) dk = 4;
+            int live_left = live_tiles_left(st);
+            int draws_left = (live_left + 3) / 4;
+            if (draws_left > 18) draws_left = 18;
+            int32_t max_sc = st.scores[0];
+            for (int i = 1; i < 4; ++i) if (st.scores[i] > max_sc) max_sc = st.scores[i];
 
-    int live_left = live_tiles_left(st);
-    int draws_left = (live_left + 3) / 4;
-    if (draws_left > 18) draws_left = 18;
-    int32_t max_sc = st.scores[0];
-    for (int i = 1; i < 4; ++i) if (st.scores[i] > max_sc) max_sc = st.scores[i];
+            rc[0]  = dk;
+            rc[1]  = (uint8_t)((st.kyoku >> 2) + 1);
+            rc[2]  = (uint8_t)(st.kyoku + 1);
+            rc[3]  = (st.honba > 16) ? 16 : st.honba;
+            rc[4]  = (st.kyotaku > 16) ? 16 : st.kyotaku;
+            rc[5]  = (uint8_t)draws_left;
+            rc[6]  = st.kan_cnt;
+            rc[7]  = (live_left == 0) ? 1 : 0;
+            rc[8]  = (!st.any_call_made && st.first_turn_open[0] && st.first_turn_open[1] && st.first_turn_open[2] && st.first_turn_open[3]) ? 1 : 0;
+            rc[9]  = st.any_call_made;
+            rc[10] = (st.kyoku >= 7 && max_sc < 30000) ? 1 : 0;
+            rc[11] = (thirteen && (cur_waits & st.river_mask[me]) != 0ULL) ? 1 : 0;
+            rc[12] = (st.furiten_temp[me] && st.riichi[me] == 0) ? 1 : 0;
+            rc[13] = ((st.furiten_temp[me] || st.furiten_riichi[me]) && st.riichi[me] > 0) ? 1 : 0;
+            if (st.phase == PHASE_TURN) {
+                rc[14] = 1; rc[15] = 1; rc[16] = (uint8_t)(s_p2c[st.last_draw_tile] + 1);
+                rc[17] = st.last_draw_aka; rc[18] = st.is_rinshan; rc[19] = 0;
+            } else if (st.phase == PHASE_RESPONSE) {
+                int rel_actor = ((int)st.turn_actor - me + 4) & 3;
+                rc[14] = (st.is_chankan > 0) ? 3 : 2;
+                rc[15] = (uint8_t)(rel_actor + 1);
+                rc[16] = (uint8_t)(s_p2c[st.last_discard_tile] + 1);
+                rc[17] = st.last_discard_aka; rc[18] = 0;
+                rc[19] = (st.is_chankan == 1) ? 2 : ((st.is_chankan == 2) ? 1 : 0);
+            }
+            rc[20] = (st.deferred_dora > 0) ? 1 : 0;
+            round_sca[r] = (float)live_left / 70.0f;
 
-    rc[0]  = dk;
-    rc[1]  = (uint8_t)((st.kyoku >> 2) + 1);
-    rc[2]  = (uint8_t)(st.kyoku + 1);
-    rc[3]  = (st.honba > 16) ? 16 : st.honba;
-    rc[4]  = (st.kyotaku > 16) ? 16 : st.kyotaku;
-    rc[5]  = (uint8_t)draws_left;
-    rc[6]  = st.kan_cnt;
-    rc[7]  = (live_left == 0) ? 1 : 0;
-    rc[8]  = (!st.any_call_made && st.first_turn_open[0] && st.first_turn_open[1] && st.first_turn_open[2] && st.first_turn_open[3]) ? 1 : 0;
-    rc[9]  = st.any_call_made;
-    rc[10] = (st.kyoku >= 7 && max_sc < 30000) ? 1 : 0;
-    rc[11] = (thirteen && (cur_waits & st.river_mask[me]) != 0ULL) ? 1 : 0;
-    rc[12] = (st.furiten_temp[me] && st.riichi[me] == 0) ? 1 : 0;
-    rc[13] = ((st.furiten_temp[me] || st.furiten_riichi[me]) && st.riichi[me] > 0) ? 1 : 0;
+            uint8_t* ra_base = rel_attr + row_tok_base * 9;
+            ra_base[2] = (uint8_t)(n_ev + 1);
 
-    // LAST_EVENT
-    if (st.phase == PHASE_TURN) {
-        rc[14] = 1; // DRAW
-        rc[15] = 1; // rel seat 0 (+1)
-        rc[16] = (uint8_t)(p2c[st.last_draw_tile] + 1);
-        rc[17] = st.last_draw_aka;
-        rc[18] = st.is_rinshan;
-        rc[19] = 0;
-    } else if (st.phase == PHASE_RESPONSE) {
-        int rel_actor = ((int)st.turn_actor - me + 4) & 3;
-        rc[14] = (st.is_chankan > 0) ? 3 : 2; // KAN_ATTEMPT or DISCARD
-        rc[15] = (uint8_t)(rel_actor + 1);
-        rc[16] = (uint8_t)(p2c[st.last_discard_tile] + 1);
-        rc[17] = st.last_discard_aka;
-        rc[18] = 0;
-        rc[19] = (st.is_chankan == 1) ? 2 : ((st.is_chankan == 2) ? 1 : 0);
-    } else {
-        rc[14] = 0; rc[15] = 0; rc[16] = 0; rc[17] = 0; rc[18] = 0; rc[19] = 0;
-    }
-    rc[20] = (st.deferred_dora > 0) ? 1 : 0;
-    round_sca[b] = (float)live_left / 70.0f;
+            // 6. SEAT tokens
+            uint8_t cur_ranks[4];
+            compute_ranks(st.scores, cur_ranks);
+            uint8_t rwind = bakaze_of(st);
+            for (int s = 0; s < 4; ++s) {
+                int ap = (me + s) & 3;
+                uint8_t* sc = seat_cat + ((size_t)r * 4 + s) * 21;
+                float*   ss = seat_sca + ((size_t)r * 4 + s) * 2;
+                uint8_t swind = jikaze_of(st, ap);
 
-    // Relation attributes for ROUND token (pos 0)
-    uint8_t* ra_base = rel_attr + row_tok_base * 9;
-    for (int k = 0; k < 9; ++k) ra_base[k] = 0;
-    ra_base[2] = (uint8_t)(n_ev + 1); // EVENT = publicEvents (id+1)
-
-    // ---------------------------------------------------------------------
-    // 6. Write 4 SEAT tokens (tokens 1..4)
-    // ---------------------------------------------------------------------
-    uint8_t cur_ranks[4];
-    compute_ranks(st.scores, cur_ranks);
-    uint8_t rwind = bakaze_of(st);
-
-    for (int s = 0; s < 4; ++s) {
-        int ap = (me + s) & 3;
-        uint8_t* sc = seat_cat + ((size_t)b * 4 + s) * 21;
-        float*   ss = seat_sca + ((size_t)b * 4 + s) * 2;
-        uint8_t swind = jikaze_of(st, ap);
-
-        int n_kans = 0, oy_han = 0, o_dora = 0, suits_m = 0;
-        bool has_h = false, o_tan = (st.meld_cnt[ap] > 0), o_trip = (st.meld_cnt[ap] > 0);
-        for (int i = 0; i < st.meld_cnt[ap]; ++i) {
-            uint32_t m = st.melds[ap][i];
-            uint8_t mt = meld_type(m), bt = meld_base(m), ma = meld_aka_mask(m);
-            if (mt >= MELD_DAIMINKAN) n_kans++;
-            o_dora += ((ma >> 0) & 1) + ((ma >> 1) & 1) + ((ma >> 2) & 1);
-            if (mt == MELD_CHI) {
-                o_trip = false;
-                if (bt % 9 == 0 || bt % 9 == 6) o_tan = false;
-                suits_m |= (1 << (bt / 9));
-                o_dora += dora_cnt_t[bt] + dora_cnt_t[bt + 1] + dora_cnt_t[bt + 2];
-            } else {
-                if (is_yaokyuu_tile(bt)) o_tan = false;
-                int sz = (mt == MELD_PON) ? 3 : 4;
-                o_dora += dora_cnt_t[bt] * sz;
-                if (bt >= 27) {
-                    has_h = true;
-                    if (bt >= 31) oy_han += 1;
-                    else {
-                        if (bt == rwind) oy_han += 1;
-                        if (bt == swind) oy_han += 1;
+                int n_kans = 0, oy_han = 0, o_dora = 0, suits_m = 0;
+                bool has_h = false, o_tan = (st.meld_cnt[ap] > 0), o_trip = (st.meld_cnt[ap] > 0);
+                for (int i = 0; i < st.meld_cnt[ap]; ++i) {
+                    uint32_t m = st.melds[ap][i];
+                    uint8_t mt = meld_type(m), bt = meld_base(m), ma = meld_aka_mask(m);
+                    if (mt >= MELD_DAIMINKAN) n_kans++;
+                    o_dora += ((ma >> 0) & 1) + ((ma >> 1) & 1) + ((ma >> 2) & 1);
+                    if (mt == MELD_CHI) {
+                        o_trip = false;
+                        if (bt % 9 == 0 || bt % 9 == 6) o_tan = false;
+                        suits_m |= (1 << (bt / 9));
+                        o_dora += s_dora_t[bt] + s_dora_t[bt + 1] + s_dora_t[bt + 2];
+                    } else {
+                        if (is_yaokyuu_tile(bt)) o_tan = false;
+                        o_dora += s_dora_t[bt] * ((mt == MELD_PON) ? 3 : 4);
+                        if (bt >= 27) {
+                            has_h = true;
+                            if (bt >= 31) oy_han += 1;
+                            else { if (bt == rwind) oy_han += 1; if (bt == swind) oy_han += 1; }
+                        } else suits_m |= (1 << (bt / 9));
                     }
-                } else {
-                    suits_m |= (1 << (bt / 9));
                 }
-            }
-        }
-        uint8_t open_suit = 0;
-        if (st.meld_cnt[ap] > 0 && (suits_m & (suits_m - 1)) == 0) {
-            if (suits_m == 0 && has_h) open_suit = 4; // HONORS
-            else if (suits_m != 0) {
-                int ps = (suits_m == 1) ? 0 : ((suits_m == 2) ? 1 : 2);
-                open_suit = (uint8_t)(canon_suit[ps] + 1); // FIRST/SECOND/THIRD
-            }
-        }
-
-        sc[0]  = (uint8_t)(s + 1);
-        sc[1]  = (uint8_t)((swind - 27) + 1);
-        sc[2]  = (uint8_t)(cur_ranks[ap] + 1);
-        sc[3]  = (uint8_t)(st.riichi[ap] + 1);
-        sc[4]  = st.ippatsu[ap];
-        sc[5]  = (st.open_meld_cnt[ap] == 0) ? 1 : 0;
-        sc[6]  = (st.discard_cnt[ap] == 0) ? 1 : 0;
-        sc[7]  = st.meld_cnt[ap];
-        sc[8]  = (uint8_t)n_kans;
-        sc[9]  = st.discard_cnt[ap];
-        sc[10] = (uint8_t)(oy_han > 5 ? 5 : oy_han);
-        sc[11] = open_suit;
-        sc[12] = o_tan ? 1 : 0;
-        sc[13] = o_trip ? 1 : 0;
-        sc[14] = (uint8_t)(o_dora > 23 ? 23 : o_dora);
-        sc[15] = st.nagashi_ok[ap];
-        if (s == 0) {
-            sc[16] = sc[17] = sc[18] = sc[19] = sc[20] = 0;
-        } else {
-            sc[16] = compute_pass_grade(st.scores, st.dealer, st.honba, st.kyotaku, me, ap, false, true);
-            sc[17] = compute_pass_grade(st.scores, st.dealer, st.honba, st.kyotaku, me, ap, false, false);
-            sc[18] = compute_pass_grade(st.scores, st.dealer, st.honba, st.kyotaku, me, ap, true,  true);
-            sc[19] = compute_pass_grade(st.scores, st.dealer, st.honba, st.kyotaku, ap, me, false, true);
-            sc[20] = compute_pass_grade(st.scores, st.dealer, st.honba, st.kyotaku, ap, me, true,  true);
-        }
-        ss[0] = (float)st.scores[ap] / 100000.0f;
-        ss[1] = (float)(st.scores[ap] - st.scores[me]) / 10000.0f;
-
-        // Relation attributes for SEAT token (pos 1+s)
-        uint8_t* ra = ra_base + (1 + s) * 9;
-        for (int k = 0; k < 9; ++k) ra[k] = 0;
-        ra[1] = (uint8_t)(s + 1); // OWNER
-        if (riichi_ev_pos[s] >= 0) ra[3] = (uint8_t)(riichi_ev_pos[s] + 1);
-        if (last_disc_pos[s] >= 0) ra[4] = (uint8_t)(last_disc_pos[s] + 1);
-    }
-
-    // ---------------------------------------------------------------------
-    // 7. Write 34 TILE tokens (tokens 5..38, in canonical tile order)
-    // ---------------------------------------------------------------------
-    for (int ct = 0; ct < 34; ++ct) {
-        uint8_t pt = c2p[ct];
-        uint8_t* tc = tile_cat + ((size_t)b * 34 + ct) * 18;
-        int rs = red_suit_of_tile(pt);
-        tc[0] = (uint8_t)(ct + 1);
-        tc[1] = st.hands[me][pt];
-        tc[2] = (rs >= 0 && ((st.hand_aka[me] >> rs) & 1)) ? 1 : 0;
-        tc[3] = (st.phase == PHASE_TURN && pt == st.last_draw_tile) ? 1 : 0;
-        tc[4] = visible[pt];
-        tc[5] = unseen[pt];
-        tc[6] = dora_cnt_t[pt];
-        tc[7] = (rs >= 0 && ((unseen_aka >> rs) & 1)) ? 1 : 0;
-        tc[8] = (uint8_t)((st.river_mask[me] >> pt) & 1ULL);
-
-        uint8_t saf[3];
-        for (int opp = 1; opp <= 3; ++opp) {
-            uint8_t sv = 0;
-            if ((river_rel[opp] >> pt) & 1ULL) sv = 1;       // GENBUTSU
-            else if ((riichi_safe[opp] >> pt) & 1ULL) sv = 2; // PASSED_AFTER_RIICHI
-            else if ((this_cycle[opp] >> pt) & 1ULL) sv = 3;  // PASSED_THIS_CYCLE
-            saf[opp - 1] = sv;
-            tc[9 + opp - 1] = sv;
-        }
-        for (int s = 0; s < 4; ++s) {
-            uint8_t sw = jikaze_of(st, (me + s) & 3);
-            uint8_t yh = 0;
-            if (pt >= 31) yh = 1;
-            else if (pt >= 27) yh = (uint8_t)((pt == rwind ? 1 : 0) + (pt == sw ? 1 : 0));
-            tc[12 + s] = yh;
-        }
-        tc[16] = (thirteen && ((cur_waits >> pt) & 1ULL)) ? 1 : 0;
-        tc[17] = (thirteen && ((cur_ukeire >> pt) & 1ULL)) ? 1 : 0;
-
-        uint8_t* ra = ra_base + (5 + ct) * 9;
-        for (int k = 0; k < 9; ++k) ra[k] = 0;
-        ra[0] = (uint8_t)(ct + 1); // TILE
-        ra[6] = saf[0];
-        ra[7] = saf[1];
-        ra[8] = saf[2];
-    }
-
-    // ---------------------------------------------------------------------
-    // 8. Write E EVENT tokens (tokens 39..39+n_ev-1)
-    // ---------------------------------------------------------------------
-    int disc_idx_cnt[4] = {0, 0, 0, 0};
-    for (int e = 0; e < n_ev; ++e) {
-        uint32_t ev = st.events[e];
-        uint8_t* ec = event_cat + ((size_t)b * PRISM_MAX_E + e) * 12;
-        float*   es = event_sca + ((size_t)b * PRISM_MAX_E + e);
-        for (int k = 0; k < 12; ++k) ec[k] = 0;
-
-        uint8_t kind = (uint8_t)(ev & 3u);
-        int abs_author = (int)((ev >> 2) & 3u);
-        int rel_author = (abs_author - me + 4) & 3;
-        uint8_t pt = (uint8_t)((ev >> 4) & 63u);
-        uint8_t ct = p2c[pt];
-
-        if (kind == 0) {
-            // DISCARD
-            int di = disc_idx_cnt[rel_author]++;
-            uint8_t cb_abs_p1 = (uint8_t)((ev >> 13) & 7u);
-            ec[0]  = 1; // PublicEvent.DISCARD (+1)
-            ec[1]  = (uint8_t)(rel_author + 1);
-            ec[2]  = (uint8_t)(ct + 1);
-            ec[3]  = (uint8_t)((ev >> 10) & 1u); // AKA
-            ec[4]  = (uint8_t)((ev >> 11) & 1u); // TSUMOGIRI
-            ec[5]  = (uint8_t)((ev >> 12) & 1u); // RIICHI_DECLARATION
-            ec[6]  = (cb_abs_p1 > 0) ? (uint8_t)((((int)(cb_abs_p1 - 1) - me + 4) & 3) + 1) : 0;
-            ec[10] = (uint8_t)(di + 1);
-            ec[11] = (riichi_ev_pos[rel_author] >= 0 && riichi_ev_pos[rel_author] < e) ? 1 : 0;
-        } else {
-            // MELD
-            uint8_t mt = (uint8_t)((ev >> 13) & 7u); // 1=CHI, 2=PON, 3=DAIMINKAN, 4=KAKAN, 5=ANKAN
-            uint8_t pk = 2; // PublicEvent: 2=CHI, 3=PON, 4=DAIMINKAN, 5=ANKAN, 6=KAKAN
-            if (mt == MELD_CHI) pk = 2;
-            else if (mt == MELD_PON) pk = 3;
-            else if (mt == MELD_DAIMINKAN) pk = 4;
-            else if (mt == MELD_ANKAN) pk = 5;
-            else if (mt == MELD_KAKAN) pk = 6;
-            uint8_t ctile = (uint8_t)((ev >> 16) & 63u);
-            uint8_t frel  = (uint8_t)((ev >> 22) & 3u);
-            uint8_t has_aka = (uint8_t)((ev >> 10) & 1u);
-            uint8_t c_aka = (uint8_t)((ev >> 11) & 1u);
-            uint8_t aka_src = 1; // NONE (+1)
-            if (has_aka) {
-                if (mt == MELD_KAKAN) aka_src = 4; // ADDED_KAN_TILE
-                else if (c_aka) aka_src = 2;       // CALLED_TILE
-                else aka_src = 3;                  // CONSUMED_HAND_TILE
-            }
-            ec[0] = pk;
-            ec[1] = (uint8_t)(rel_author + 1);
-            ec[2] = (uint8_t)(ct + 1);
-            ec[7] = (uint8_t)(p2c[ctile] + 1);
-            ec[8] = (frel > 0) ? (uint8_t)(((rel_author + (int)frel) & 3) + 1) : 0;
-            ec[9] = aka_src;
-            ec[11] = (riichi_ev_pos[rel_author] >= 0 && riichi_ev_pos[rel_author] < e) ? 1 : 0;
-        }
-        *es = (float)(n_ev - 1 - e) / (float)PRISM_MAX_E;
-
-        uint8_t* ra = ra_base + (39 + e) * 9;
-        for (int k = 0; k < 9; ++k) ra[k] = 0;
-        ra[0] = (uint8_t)(ct + 1);
-        ra[1] = (uint8_t)(rel_author + 1);
-        ra[2] = (uint8_t)(e + 1);
-        if (riichi_ev_pos[rel_author] >= 0) ra[3] = (uint8_t)(riichi_ev_pos[rel_author] + 1);
-        if (last_disc_pos[rel_author] >= 0) ra[4] = (uint8_t)(last_disc_pos[rel_author] + 1);
-        uint8_t link = (uint8_t)((ev >> 24) & 255u);
-        if (link < n_ev) ra[5] = (uint8_t)(link + 1);
-    }
-
-    // ---------------------------------------------------------------------
-    // 9. Expand Legal Actions & Transitions (exact Tokenizer.java + WaitProjection!)
-    // ---------------------------------------------------------------------
-    int num_a = 0;
-    int num_t = 0;
-
-    // Helper to write a single transition at slot `ti`
-    auto write_nonterminal_trans = [&](
-        int ti, uint8_t act_type, int main_pt, uint8_t tile_sel,
-        int call_disc_pt, bool call_disc_aka, int source_rel,
-        const uint8_t ah[34], uint8_t a_aka,
-        const uint32_t amelds[4], uint8_t amcnt, uint8_t aomcnt,
-        uint8_t tr_riichi_state, bool declares_riichi,
-        float out_dex[8]) {
-
-        uint8_t* tc = trans_cat + ((size_t)b * PRISM_MAX_T + ti) * 18;
-        float*   ts = trans_sca + ((size_t)b * PRISM_MAX_T + ti) * 6;
-        float*   de = discard_exact + ((size_t)b * PRISM_MAX_T + ti) * 8;
-        int64_t* cd = trans_codes + ((size_t)b * PRISM_MAX_T + ti) * 39;
-
-        for (int k = 0; k < 18; ++k) tc[k] = 0;
-        for (int k = 0; k < 6; ++k)  ts[k] = 0.0f;
-        for (int k = 0; k < 8; ++k)  { de[k] = 0.0f; out_dex[k] = 0.0f; }
-
-        tc[0] = act_type;
-        tc[1] = (main_pt >= 0) ? (uint8_t)(p2c[main_pt] + 1) : 0;
-        tc[2] = tile_sel;
-        tc[3] = (call_disc_pt >= 0) ? (uint8_t)(p2c[call_disc_pt] + 1) : 0;
-        tc[4] = call_disc_aka ? 1 : 0;
-        tc[5] = (aomcnt == 0) ? 1 : 0;
-
-        // Compute after-hand owned_total & dora
-        uint8_t a_owned[34];
-        for (int i = 0; i < 34; ++i) a_owned[i] = ah[i];
-        int a_dora = ((a_aka >> 0) & 1) + ((a_aka >> 1) & 1) + ((a_aka >> 2) & 1);
-        for (int i = 0; i < amcnt; ++i) {
-            uint32_t m = amelds[i];
-            uint8_t mt = meld_type(m), bt = meld_base(m), ma = meld_aka_mask(m);
-            a_dora += ((ma >> 0) & 1) + ((ma >> 1) & 1) + ((ma >> 2) & 1);
-            if (mt == MELD_CHI) { a_owned[bt]++; a_owned[bt + 1]++; a_owned[bt + 2]++; }
-            else if (mt == MELD_PON) a_owned[bt] += 3;
-            else a_owned[bt] += 4;
-        }
-        for (int i = 0; i < 34; ++i) a_dora += a_owned[i] * dora_cnt_t[i];
-        tc[13] = (uint8_t)(a_dora > 23 ? 23 : a_dora);
-
-        // Shanten & ukeire & waits
-        int ld3 = 4 - (int)amcnt;
-        int sn = calc_shanten_normal(tbl, ah, ld3);
-        int sc = (amcnt == 0) ? calc_shanten_chiitoi(ah) : 99;
-        int sk = (amcnt == 0) ? calc_shanten_kokushi(ah) : 99;
-        int smin = sn;
-        if (sc < smin) smin = sc;
-        if (sk < smin) smin = sk;
-        if (smin < 0) smin = 0;
-        if (smin > 6) smin = 6;
-
-        uint64_t uke = calc_ukeire_mask(tbl, ah, ld3, smin, a_owned);
-        uint64_t wm  = (smin == 0) ? uke : 0ULL;
-        int live_u = 0, u_kinds = 0, w_kinds = 0;
-        for (int i = 0; i < 34; ++i) {
-            if ((uke >> i) & 1ULL) { u_kinds++; live_u += unseen[i]; }
-            if ((wm  >> i) & 1ULL) w_kinds++;
-        }
-
-        // Furiten
-        uint64_t riv = st.river_mask[me];
-        int disc_pt = (call_disc_pt >= 0) ? call_disc_pt : ((act_type == ACT_T_DAHAI || act_type == ACT_T_RIICHI_DAHAI) ? main_pt : -1);
-        if (disc_pt >= 0) riv |= (1ULL << disc_pt);
-        uint8_t fur = 0; // 0=none, 1=DISCARD, 2=TEMPORARY, 3=RIICHI_PERSISTENT
-        if (wm != 0ULL) {
-            bool wait_off = (st.phase == PHASE_RESPONSE && st.last_discard_tile < 34 && (((wm >> st.last_discard_tile) & 1ULL) != 0ULL));
-            if ((wm & riv) != 0ULL) fur = 1;
-            else if (disc_pt >= 0) {
-                if ((st.furiten_temp[me] || st.furiten_riichi[me]) && st.riichi[me] > 0) fur = 3;
-            } else {
-                if (st.furiten_temp[me] || st.furiten_riichi[me] || wait_off) {
-                    fur = (st.riichi[me] > 0) ? 3 : 2;
+                uint8_t open_suit = 0;
+                if (st.meld_cnt[ap] > 0 && (suits_m & (suits_m - 1)) == 0) {
+                    if (suits_m == 0 && has_h) open_suit = 4;
+                    else if (suits_m != 0) open_suit = (uint8_t)(canon_suit[(suits_m == 1) ? 0 : ((suits_m == 2) ? 1 : 2)] + 1);
                 }
+                sc[0]  = (uint8_t)(s + 1);
+                sc[1]  = (uint8_t)((swind - 27) + 1);
+                sc[2]  = (uint8_t)(cur_ranks[ap] + 1);
+                sc[3]  = (uint8_t)(st.riichi[ap] + 1);
+                sc[4]  = st.ippatsu[ap];
+                sc[5]  = (st.open_meld_cnt[ap] == 0) ? 1 : 0;
+                sc[6]  = (st.discard_cnt[ap] == 0) ? 1 : 0;
+                sc[7]  = st.meld_cnt[ap];
+                sc[8]  = (uint8_t)n_kans;
+                sc[9]  = st.discard_cnt[ap];
+                sc[10] = (uint8_t)(oy_han > 5 ? 5 : oy_han);
+                sc[11] = open_suit;
+                sc[12] = o_tan ? 1 : 0;
+                sc[13] = o_trip ? 1 : 0;
+                sc[14] = (uint8_t)(o_dora > 23 ? 23 : o_dora);
+                sc[15] = st.nagashi_ok[ap];
+                if (s > 0) {
+                    sc[16] = compute_pass_grade(st.scores, st.dealer, st.honba, st.kyotaku, me, ap, false, true);
+                    sc[17] = compute_pass_grade(st.scores, st.dealer, st.honba, st.kyotaku, me, ap, false, false);
+                    sc[18] = compute_pass_grade(st.scores, st.dealer, st.honba, st.kyotaku, me, ap, true,  true);
+                    sc[19] = compute_pass_grade(st.scores, st.dealer, st.honba, st.kyotaku, ap, me, false, true);
+                    sc[20] = compute_pass_grade(st.scores, st.dealer, st.honba, st.kyotaku, ap, me, true,  true);
+                }
+                ss[0] = (float)st.scores[ap] / 100000.0f;
+                ss[1] = (float)(st.scores[ap] - st.scores[me]) / 10000.0f;
+
+                uint8_t* ra = ra_base + (1 + s) * 9;
+                ra[1] = (uint8_t)(s + 1);
+                if (riichi_ev_pos[s] >= 0) ra[3] = (uint8_t)(riichi_ev_pos[s] + 1);
+                if (last_disc_pos[s] >= 0) ra[4] = (uint8_t)(last_disc_pos[s] + 1);
             }
-        }
 
-        tc[6]  = (uint8_t)(smin + 1);
-        tc[7]  = (uint8_t)((sn < 0 ? 0 : (sn > 8 ? 8 : sn)) + 1);
-        tc[8]  = (amcnt == 0) ? (uint8_t)((sc < 0 ? 0 : (sc > 6 ? 6 : sc)) + 1) : 0;
-        tc[9]  = (amcnt == 0) ? (uint8_t)((sk < 0 ? 0 : (sk > 13 ? 13 : sk)) + 1) : 0;
-        tc[10] = (uint8_t)(u_kinds > 34 ? 34 : u_kinds);
-        tc[11] = (uint8_t)(w_kinds > 13 ? 13 : w_kinds);
-        tc[12] = fur;
-
-        ts[0] = (float)live_u / 34.0f;
-        ts[1] = hit_within(total_unseen, live_u, 1);
-        ts[2] = hit_within(total_unseen, live_u, 2);
-        ts[3] = hit_within(total_unseen, live_u, 3);
-
-        uint8_t wclass[34];
-        for (int i = 0; i < 34; ++i) wclass[i] = 0;
-        if (wm != 0ULL) {
-            int l_ry = 0, l_ty = 0;
-            bool ron_blk = (fur == 1 || fur == 3);
-            project_tenpai_waits(
-                st, me, ah, a_aka, amelds, amcnt, aomcnt,
-                wm, unseen, unseen_aka,
-                tr_riichi_state, declares_riichi, ron_blk,
-                de, wclass, l_ry, l_ty);
-            ts[4] = (float)l_ry / 16.0f;
-            ts[5] = (float)l_ty / 16.0f;
-            for (int k = 0; k < 8; ++k) out_dex[k] = de[k];
-        }
-
-        // Write 39 key codes for CandidateLayer Cross-Attention!
-        cd[0] = 0;
-        for (int s = 0; s < 4; ++s) cd[1 + s] = 1 + s * 2 + (s == source_rel ? 1 : 0);
-        for (int ct = 0; ct < 34; ++ct) {
-            uint8_t pt = c2p[ct];
-            int ac = (int)ah[pt];
-            int uk = (int)((uke >> pt) & 1ULL);
-            int wc = (int)wclass[pt];
-            int ds = (pt == disc_pt) ? 1 : 0;
-            cd[5 + ct] = 9 + ((ac * 2 + uk) * 5 + wc) * 2 + ds;
-        }
-    };
-
-    auto write_terminal_trans = [&](
-        int ti, uint8_t act_type, int main_pt, int source_rel,
-        uint8_t han, uint8_t fu_code, uint8_t ym, uint8_t ura_cnt) {
-        uint8_t* tc = trans_cat + ((size_t)b * PRISM_MAX_T + ti) * 18;
-        float*   ts = trans_sca + ((size_t)b * PRISM_MAX_T + ti) * 6;
-        float*   de = discard_exact + ((size_t)b * PRISM_MAX_T + ti) * 8;
-        int64_t* cd = trans_codes + ((size_t)b * PRISM_MAX_T + ti) * 39;
-        for (int k = 0; k < 18; ++k) tc[k] = 0;
-        for (int k = 0; k < 6; ++k)  ts[k] = 0.0f;
-        for (int k = 0; k < 8; ++k)  de[k] = 0.0f;
-        tc[0] = act_type;
-        tc[1] = (main_pt >= 0) ? (uint8_t)(p2c[main_pt] + 1) : 0;
-        tc[2] = 1; // NOT_APPLICABLE
-        tc[5] = (st.open_meld_cnt[me] == 0) ? 1 : 0;
-        tc[14] = (ym > 0) ? 0 : (han > 13 ? 13 : han);
-        tc[15] = fu_code;
-        tc[16] = (ym > 12) ? 12 : ym;
-        tc[17] = ura_cnt;
-        cd[0] = 0;
-        for (int s = 0; s < 4; ++s) cd[1 + s] = 1 + s * 2 + (s == source_rel ? 1 : 0);
-        for (int ct = 0; ct < 34; ++ct) {
-            uint8_t pt = c2p[ct];
-            cd[5 + ct] = 9 + ((int)st.hands[me][pt] * 2) * 10;
-        }
-    };
-
-    auto add_action = [&](uint8_t role, int t_start, int t_cnt, int base_a, int env_id, const float aex[10]) -> int {
-        if (num_a >= PRISM_MAX_A) return -1;
-        int ai = num_a++;
-        size_t idx = (size_t)b * PRISM_MAX_A + ai;
-        action_valid[idx] = 1;
-        action_role[idx] = role;
-        action_t_start[idx] = t_start;
-        action_t_cnt[idx] = t_cnt;
-        action_base[idx] = base_a;
-        action_env_id[idx] = env_id;
-        float* dst = action_exact + idx * 10;
-        for (int k = 0; k < 10; ++k) dst[k] = aex ? aex[k] : 0.0f;
-        return ai;
-    };
-
-    // Helper: fill WinExact[10] for Ron / Tsumo action
-    auto fill_win_exact = [&](bool is_ron, uint8_t wt, uint8_t ron_aka, AgariResult& out_r, float wex[10]) {
-        for (int k = 0; k < 10; ++k) wex[k] = 0.0f;
-        out_r = evaluate_player_agari(st, me, wt, is_ron, is_ron && st.is_chankan == 1, true, ron_aka);
-        // Re-evaluate WITHOUT ura dora (WinExact uses visible dora only!)
-        // Note: count_player_doras with include_ura=false
-        AgariResult r_vis = evaluate_player_agari(st, me, wt, is_ron, is_ron && st.is_chankan == 1, false, ron_aka);
-        // Compute visible dora directly:
-        int vd = ((st.hand_aka[me] >> 0) & 1) + ((st.hand_aka[me] >> 1) & 1) + ((st.hand_aka[me] >> 2) & 1) + (is_ron ? ron_aka : 0);
-        for (int i = 0; i < st.meld_cnt[me]; ++i) {
-            uint8_t ma = meld_aka_mask(st.melds[me][i]);
-            vd += ((ma >> 0) & 1) + ((ma >> 1) & 1) + ((ma >> 2) & 1);
-        }
-        for (int t = 0; t < 34; ++t) vd += owned_total[t] * dora_cnt_t[t];
-        if (is_ron) vd += dora_cnt_t[wt];
-        // Recompute payment with visible dora (exact match to WinSettlementProjection without ura)
-        if (r_vis.valid && r_vis.yakuman == 0) {
-            r_vis.han = (uint8_t)(r_vis.han + vd);
-            if (r_vis.han >= 5) r_vis.fu = 0;
-            fill_payments(r_vis, (me == st.dealer) ? 1 : 0);
-        }
-        out_r = r_vis;
-        int32_t af[4];
-        for (int k = 0; k < 4; ++k) af[k] = st.scores[k];
-        int32_t sticks = (int32_t)st.kyotaku * 1000;
-        int32_t gain = 0;
-        bool pao = (out_r.yakuman > 0) && (st.pao_daisangen[me] != 255 || st.pao_daisuushii[me] != 255);
-        if (is_ron) {
-            int32_t pay = out_r.ron_pay + (int32_t)st.honba * 300;
-            gain = pay + sticks;
-            af[me] += gain;
-            af[st.turn_actor] -= pay;
-        } else {
-            if (me == st.dealer) {
-                int32_t each = out_r.tsumo_ko_pay + (int32_t)st.honba * 100;
-                gain = each * 3 + sticks;
-                af[me] += gain;
-                for (int k = 0; k < 4; ++k) if (k != me) af[k] -= each;
-            } else {
-                int32_t op = out_r.tsumo_oya_pay + (int32_t)st.honba * 100;
-                int32_t kp = out_r.tsumo_ko_pay + (int32_t)st.honba * 100;
-                gain = op + kp * 2 + sticks;
-                af[me] += gain;
-                for (int k = 0; k < 4; ++k) if (k != me) af[k] -= (k == st.dealer) ? op : kp;
-            }
-        }
-        uint8_t rk[4]; compute_ranks(af, rk);
-        bool ends = check_finishes_hanchan(st.kyoku, af, me == st.dealer, st.round_mode);
-        wex[0] = ends ? 1.0f : 0.0f;
-        wex[1] = ends ? TENHOU_UTIL[rk[me]] : 0.0f;
-        wex[2 + rk[me]] = 1.0f;
-        wex[6] = (float)gain / 10000.0f;
-        wex[7] = (me == st.dealer && !ends) ? 1.0f : 0.0f;
-        wex[8] = pao ? 1.0f : 0.0f;
-        wex[9] = (st.riichi[me] > 0) ? 1.0f : 0.0f;
-    };
-
-    if (st.phase == PHASE_TURN || st.phase == PHASE_POST_CALL_DISCARD) {
-        // 1. All legal discards 0..36 (and paired RIICHI_DAHAI if lmask[37])
-        bool can_riichi = (st.phase == PHASE_TURN && lmask[37] != 0);
-        uint8_t decl_rstate = (!st.any_call_made && st.first_turn_open[me]) ? 2 : 1;
-
-        for (int a = 0; a <= 36; ++a) {
-            if (!lmask[a]) continue;
-            uint8_t pt = (a < 34) ? (uint8_t)a : (uint8_t)(4 + (a - 34) * 9);
-            bool aka = (a >= 34);
-            bool tsumogiri = (st.phase == PHASE_TURN && pt == st.last_draw_tile && (aka ? 1 : 0) == st.last_draw_aka);
-
-            uint8_t ah[34];
-            for (int i = 0; i < 34; ++i) ah[i] = st.hands[me][i];
-            ah[pt]--;
-            uint8_t a_aka = st.hand_aka[me];
-            if (aka) a_aka &= ~(1u << (a - 34));
-
-            float dama_dex[8];
-            int t_dama = num_t++;
-            write_nonterminal_trans(
-                t_dama, ACT_T_DAHAI, pt, tile_sel_code(aka, tsumogiri),
-                -1, false, -1,
-                ah, a_aka, st.melds[me], st.meld_cnt[me], st.open_meld_cnt[me],
-                st.riichi[me], false, dama_dex);
-            int a_dama = add_action(P_ROLE_DISCARD, t_dama, 1, -1, a, nullptr);
-
-            // If Riichi is legal and this discard leaves shanten == 0, add RIICHI_DAHAI(a)!
-            if (can_riichi && calc_shanten_all(tbl, ah, 4 - (int)st.meld_cnt[me]) == 0 && num_t < PRISM_MAX_T) {
-                float r_dex[8];
-                int t_ri = num_t++;
-                write_nonterminal_trans(
-                    t_ri, ACT_T_RIICHI_DAHAI, pt, tile_sel_code(aka, tsumogiri),
-                    -1, false, -1,
-                    ah, a_aka, st.melds[me], st.meld_cnt[me], st.open_meld_cnt[me],
-                    decl_rstate, true, r_dex);
-                float rex[10] = {0};
-                // RiichiExact[0..5] = r_dex[2..7] - dama_dex[2..7]
-                for (int k = 0; k < 6; ++k) rex[k] = r_dex[2 + k] - dama_dex[2 + k];
-                add_action(P_ROLE_RIICHI, t_ri, 1, a_dama, 100 + a, rex);
-            }
-        }
-
-        // 2. Ankan / Kakan (47..80)
-        if (st.phase == PHASE_TURN) {
-            for (int a = 47; a <= 80; ++a) {
-                if (!lmask[a] || num_t >= PRISM_MAX_T) continue;
-                uint8_t pt = (uint8_t)(a - 47);
-                bool is_ankan = (st.hands[me][pt] == 4);
-                uint8_t ah[34];
-                for (int i = 0; i < 34; ++i) ah[i] = st.hands[me][i];
-                uint8_t a_aka = st.hand_aka[me];
-                uint32_t amelds[4];
-                for (int i = 0; i < st.meld_cnt[me]; ++i) amelds[i] = st.melds[me][i];
-                uint8_t amcnt = st.meld_cnt[me];
+            // 7. TILE tokens
+            for (int ct = 0; ct < 34; ++ct) {
+                uint8_t pt = s_c2p[ct];
+                uint8_t* tc = tile_cat + ((size_t)r * 34 + ct) * 18;
                 int rs = red_suit_of_tile(pt);
-                uint8_t aka_u = 0;
-                if (rs >= 0 && ((a_aka >> rs) & 1)) { aka_u = (uint8_t)(1u << rs); a_aka &= ~aka_u; }
-                if (is_ankan) {
-                    ah[pt] -= 4;
-                    amelds[amcnt++] = pack_meld(MELD_ANKAN, pt, pt, 0, aka_u, 0, 0);
+                tc[0] = (uint8_t)(ct + 1);
+                tc[1] = st.hands[me][pt];
+                tc[2] = (rs >= 0 && ((st.hand_aka[me] >> rs) & 1)) ? 1 : 0;
+                tc[3] = (st.phase == PHASE_TURN && pt == st.last_draw_tile) ? 1 : 0;
+                tc[4] = s_visible[pt];
+                tc[5] = s_unseen[pt];
+                tc[6] = s_dora_t[pt];
+                tc[7] = (rs >= 0 && ((s_unseen_aka >> rs) & 1)) ? 1 : 0;
+                tc[8] = (uint8_t)((st.river_mask[me] >> pt) & 1ULL);
+                uint8_t saf[3];
+                for (int opp = 1; opp <= 3; ++opp) {
+                    uint8_t sv = 0;
+                    if ((river_rel[opp] >> pt) & 1ULL) sv = 1;
+                    else if ((riichi_safe[opp] >> pt) & 1ULL) sv = 2;
+                    else if ((this_cycle[opp] >> pt) & 1ULL) sv = 3;
+                    saf[opp - 1] = sv;
+                    tc[9 + opp - 1] = sv;
+                }
+                for (int s = 0; s < 4; ++s) {
+                    uint8_t sw = jikaze_of(st, (me + s) & 3);
+                    uint8_t yh = (pt >= 31) ? 1 : ((pt >= 27) ? (uint8_t)((pt == rwind ? 1 : 0) + (pt == sw ? 1 : 0)) : 0);
+                    tc[12 + s] = yh;
+                }
+                tc[16] = (thirteen && ((cur_waits >> pt) & 1ULL)) ? 1 : 0;
+                tc[17] = (thirteen && ((cur_ukeire >> pt) & 1ULL)) ? 1 : 0;
+
+                uint8_t* ra = ra_base + (5 + ct) * 9;
+                ra[0] = (uint8_t)(ct + 1);
+                ra[6] = saf[0]; ra[7] = saf[1]; ra[8] = saf[2];
+            }
+
+            // 8. EVENT tokens (including DORA_INDICATOR kind==2!)
+            int disc_idx_cnt[4] = {0, 0, 0, 0};
+            for (int e = 0; e < n_ev; ++e) {
+                uint32_t ev = st.events[e];
+                uint8_t* ec = event_cat + ((size_t)r * PRISM_MAX_E + e) * 12;
+                float*   es = event_sca + ((size_t)r * PRISM_MAX_E + e);
+                uint8_t kind = (uint8_t)(ev & 3u);
+                uint8_t pt = (uint8_t)((ev >> 4) & 63u);
+                uint8_t ct = s_p2c[pt];
+                uint8_t* ra = ra_base + (39 + e) * 9;
+                ra[0] = (uint8_t)(ct + 1);
+                ra[2] = (uint8_t)(e + 1);
+                uint8_t link = (uint8_t)((ev >> 24) & 255u);
+                if (link < n_ev) ra[5] = (uint8_t)(link + 1);
+
+                if (kind == 2) {
+                    // DORA_INDICATOR
+                    ec[0] = 7; // PublicEvent.DORA_INDICATOR (+1)
+                    ec[2] = (uint8_t)(ct + 1);
                 } else {
-                    ah[pt] -= 1;
-                    for (int i = 0; i < amcnt; ++i) {
-                        if (meld_type(amelds[i]) == MELD_PON && meld_base(amelds[i]) == pt) {
-                            amelds[i] = pack_meld(MELD_KAKAN, pt, pt, meld_from_rel(amelds[i]), meld_aka_mask(amelds[i]) | aka_u, 0, 0);
-                            break;
-                        }
+                    int rel_author = (((int)((ev >> 2) & 3u)) - me + 4) & 3;
+                    ra[1] = (uint8_t)(rel_author + 1);
+                    if (riichi_ev_pos[rel_author] >= 0) ra[3] = (uint8_t)(riichi_ev_pos[rel_author] + 1);
+                    if (last_disc_pos[rel_author] >= 0) ra[4] = (uint8_t)(last_disc_pos[rel_author] + 1);
+                    if (kind == 0) {
+                        int di = disc_idx_cnt[rel_author]++;
+                        uint8_t cb_abs_p1 = (uint8_t)((ev >> 13) & 7u);
+                        ec[0]  = 1;
+                        ec[1]  = (uint8_t)(rel_author + 1);
+                        ec[2]  = (uint8_t)(ct + 1);
+                        ec[3]  = (uint8_t)((ev >> 10) & 1u);
+                        ec[4]  = (uint8_t)((ev >> 11) & 1u);
+                        ec[5]  = (uint8_t)((ev >> 12) & 1u);
+                        ec[6]  = (cb_abs_p1 > 0) ? (uint8_t)((((int)(cb_abs_p1 - 1) - me + 4) & 3) + 1) : 0;
+                        ec[10] = (uint8_t)(di + 1);
+                        ec[11] = (riichi_ev_pos[rel_author] >= 0 && riichi_ev_pos[rel_author] < e) ? 1 : 0;
+                    } else {
+                        uint8_t mt = (uint8_t)((ev >> 13) & 7u);
+                        uint8_t pk = (mt == MELD_CHI) ? 2 : ((mt == MELD_PON) ? 3 : ((mt == MELD_DAIMINKAN) ? 4 : ((mt == MELD_ANKAN) ? 5 : 6)));
+                        uint8_t ctile = (uint8_t)((ev >> 16) & 63u);
+                        uint8_t frel  = (uint8_t)((ev >> 22) & 3u);
+                        uint8_t has_aka = (uint8_t)((ev >> 10) & 1u);
+                        uint8_t c_aka = (uint8_t)((ev >> 11) & 1u);
+                        uint8_t aka_src = 1;
+                        if (has_aka) aka_src = (mt == MELD_KAKAN) ? 4 : (c_aka ? 2 : 3);
+                        ec[0] = pk;
+                        ec[1] = (uint8_t)(rel_author + 1);
+                        ec[2] = (uint8_t)(ct + 1);
+                        ec[7] = (uint8_t)(s_p2c[ctile] + 1);
+                        ec[8] = (frel > 0) ? (uint8_t)(((rel_author + (int)frel) & 3) + 1) : 0;
+                        ec[9] = aka_src;
+                        ec[11] = (riichi_ev_pos[rel_author] >= 0 && riichi_ev_pos[rel_author] < e) ? 1 : 0;
                     }
                 }
-                float dummy[8];
-                int tk = num_t++;
-                write_nonterminal_trans(
-                    tk, is_ankan ? ACT_T_ANKAN : ACT_T_KAKAN, pt, 1,
-                    -1, false, -1,
-                    ah, a_aka, amelds, amcnt, st.open_meld_cnt[me],
-                    st.riichi[me], false, dummy);
-                add_action(P_ROLE_KAN, tk, 1, -1, a, nullptr);
+                *es = (float)(n_ev - 1 - e) / (float)PRISM_MAX_E;
             }
-            // 3. Tsumo Agari (81)
-            if (lmask[81] && num_t < PRISM_MAX_T) {
-                float wex[10];
-                AgariResult r;
-                fill_win_exact(false, st.last_draw_tile, 0, r, wex);
-                int tt = num_t++;
-                write_terminal_trans(tt, ACT_T_TSUMO, st.last_draw_tile, -1, r.han, encode_fu_prism(r.han, r.fu, r.yakuman), r.yakuman, (st.riichi[me] > 0 ? st.dora_cnt : (uint8_t)0));
-                add_action(P_ROLE_TSUMO, tt, 1, -1, 81, wex);
-            }
-            // 4. Kyuushu Kyuuhai (83)
-            if (lmask[83] && num_t < PRISM_MAX_T) {
-                int tk = num_t++;
-                write_terminal_trans(tk, ACT_T_KYUSHU, -1, -1, 0, 0, 0, 0);
-                add_action(P_ROLE_KYUSHU, tk, 1, -1, 83, nullptr);
-            }
-        }
-    } else if (st.phase == PHASE_RESPONSE) {
-        int rel_src = ((int)st.turn_actor - me + 4) & 3;
-        uint8_t wt = st.last_discard_tile;
 
-        // 1. PASS (always action 0 in response so base_a = 0!)
-        float dummy[8];
-        int t_pass = num_t++;
-        write_nonterminal_trans(
-            t_pass, ACT_T_PASS, -1, 1, -1, false, -1,
-            st.hands[me], st.hand_aka[me], st.melds[me], st.meld_cnt[me], st.open_meld_cnt[me],
-            st.riichi[me], false, dummy);
-        int a_pass = add_action(P_ROLE_PASS, t_pass, 1, -1, 84, nullptr);
+            // 9. Populate transition job list in SMEM (super fast, zero shanten/wait calc here!)
+            int num_a = 0, num_t = 0;
+            auto push_act = [&](uint8_t role, int t_start, int t_cnt, int base_a, int env_id) -> int {
+                if (num_a >= PRISM_MAX_A) return -1;
+                int ai = num_a++;
+                size_t idx = (size_t)r * PRISM_MAX_A + ai;
+                action_valid[idx] = 1;
+                action_role[idx] = role;
+                action_t_start[idx] = t_start;
+                action_t_cnt[idx] = t_cnt;
+                action_base[idx] = base_a;
+                action_env_id[idx] = env_id;
+                return ai;
+            };
 
-        // 2. RON (82)
-        if (lmask[82] && num_t < PRISM_MAX_T) {
-            float wex[10];
-            AgariResult r;
-            fill_win_exact(true, wt, st.last_discard_aka, r, wex);
-            int tr = num_t++;
-            write_terminal_trans(tr, ACT_T_RON, wt, rel_src, r.han, encode_fu_prism(r.han, r.fu, r.yakuman), r.yakuman, (st.riichi[me] > 0 ? st.dora_cnt : (uint8_t)0));
-            add_action(P_ROLE_RON, tr, 1, a_pass, 82, wex);
-        }
+            if (st.phase == PHASE_TURN || st.phase == PHASE_POST_CALL_DISCARD) {
+                bool can_riichi = (st.phase == PHASE_TURN && lmask[37] != 0);
+                uint8_t decl_rstate = (!st.any_call_made && st.first_turn_open[me]) ? 2 : 1;
+                for (int a = 0; a <= 36; ++a) {
+                    if (!lmask[a] || num_t >= PRISM_MAX_T) continue;
+                    uint8_t pt = (a < 34) ? (uint8_t)a : (uint8_t)(4 + (a - 34) * 9);
+                    bool aka = (a >= 34);
+                    bool tsumogiri = (st.phase == PHASE_TURN && pt == st.last_draw_tile && (aka ? 1 : 0) == st.last_draw_aka);
+                    int ti = num_t++;
+                    TransJob& j = s_jobs[ti];
+                    j.is_term = 0; j.act_type = ACT_T_DAHAI; j.main_pt = (int8_t)pt;
+                    j.tile_sel = tile_sel_code(aka, tsumogiri);
+                    j.call_disc_pt = -1; j.call_disc_aka = 0; j.source_rel = -1;
+                    j.tr_riichi_state = st.riichi[me]; j.declares_riichi = 0;
+                    j.amcnt = st.meld_cnt[me]; j.aomcnt = st.open_meld_cnt[me];
+                    j.a_aka = aka ? (uint8_t)(st.hand_aka[me] & ~(1u << (a - 34))) : st.hand_aka[me];
+                    j.dama_job_idx = -1;
+                    for (int i = 0; i < 34; ++i) j.ah[i] = st.hands[me][i];
+                    j.ah[pt]--;
+                    for (int i = 0; i < j.amcnt; ++i) j.amelds[i] = st.melds[me][i];
+                    int a_dama = push_act(P_ROLE_DISCARD, ti, 1, -1, a);
+                    j.action_idx = (int8_t)a_dama;
 
-        // 3. DAIMINKAN (46)
-        if (lmask[46] && num_t < PRISM_MAX_T) {
-            uint8_t ah[34]; for (int i = 0; i < 34; ++i) ah[i] = st.hands[me][i];
-            ah[wt] -= 3;
-            uint8_t a_aka = st.hand_aka[me];
-            uint8_t ma = 0;
-            int rs = red_suit_of_tile(wt);
-            if (rs >= 0) {
-                if (st.last_discard_aka) ma |= (uint8_t)(1u << rs);
-                if ((a_aka >> rs) & 1) { ma |= (uint8_t)(1u << rs); a_aka &= ~(1u << rs); }
-            }
-            uint32_t amelds[4]; for (int i = 0; i < st.meld_cnt[me]; ++i) amelds[i] = st.melds[me][i];
-            amelds[st.meld_cnt[me]] = pack_meld(MELD_DAIMINKAN, wt, wt, (uint8_t)rel_src, ma, 0, st.last_discard_aka);
-            int td = num_t++;
-            write_nonterminal_trans(
-                td, ACT_T_DAIMINKAN, wt, 1, -1, false, rel_src,
-                ah, a_aka, amelds, (uint8_t)(st.meld_cnt[me] + 1), (uint8_t)(st.open_meld_cnt[me] + 1),
-                0, false, dummy);
-            add_action(P_ROLE_CALL, td, 1, a_pass, 46, nullptr);
-        }
-
-        // 4. PON (44, 45) & CHI (38..43) 鈥?expand post-call discards!
-        for (int a = 38; a <= 45; ++a) {
-            if (!lmask[a]) continue;
-            bool is_pon = (a >= 44);
-            bool use_red = is_pon ? (a == 45) : (a >= 41);
-            uint8_t ah_base[34]; for (int i = 0; i < 34; ++i) ah_base[i] = st.hands[me][i];
-            uint8_t a_aka_base = st.hand_aka[me];
-            uint8_t ma = 0;
-            uint8_t f1 = wt, f2 = 255;
-            uint8_t base_tile = wt;
-            uint8_t cpos = 0;
-
-            if (is_pon) {
-                ah_base[wt] -= 2;
-                int rs = red_suit_of_tile(wt);
-                if (rs >= 0) {
-                    if (st.last_discard_aka) ma |= (uint8_t)(1u << rs);
-                    if (use_red) { ma |= (uint8_t)(1u << rs); a_aka_base &= ~(1u << rs); }
+                    if (can_riichi && calc_shanten_all(tbl, j.ah, 4 - (int)j.amcnt) == 0 && num_t < PRISM_MAX_T) {
+                        int tri = num_t++;
+                        s_jobs[tri] = j;
+                        s_jobs[tri].act_type = ACT_T_RIICHI_DAHAI;
+                        s_jobs[tri].tr_riichi_state = decl_rstate;
+                        s_jobs[tri].declares_riichi = 1;
+                        s_jobs[tri].dama_job_idx = (int8_t)ti;
+                        int a_ri = push_act(P_ROLE_RIICHI, tri, 1, a_dama, 100 + a);
+                        s_jobs[tri].action_idx = (int8_t)a_ri;
+                    }
                 }
-            } else {
-                cpos = (uint8_t)((a - 38) % 3);
-                base_tile = (uint8_t)(wt - cpos);
-                uint8_t suit = wt / 9;
-                for (int k = 0; k < 3; ++k) {
-                    uint8_t ct = (uint8_t)(base_tile + k);
-                    if (ct != wt) ah_base[ct]--;
+                if (st.phase == PHASE_TURN) {
+                    for (int a = 47; a <= 80; ++a) {
+                        if (!lmask[a] || num_t >= PRISM_MAX_T) continue;
+                        uint8_t pt = (uint8_t)(a - 47);
+                        bool is_ankan = (st.hands[me][pt] == 4);
+                        int ti = num_t++;
+                        TransJob& j = s_jobs[ti];
+                        j.is_term = 0; j.act_type = is_ankan ? ACT_T_ANKAN : ACT_T_KAKAN;
+                        j.main_pt = (int8_t)pt; j.tile_sel = 1; j.call_disc_pt = -1; j.call_disc_aka = 0;
+                        j.source_rel = -1; j.tr_riichi_state = st.riichi[me]; j.declares_riichi = 0;
+                        j.amcnt = st.meld_cnt[me]; j.aomcnt = st.open_meld_cnt[me]; j.a_aka = st.hand_aka[me];
+                        j.dama_job_idx = -1;
+                        for (int i = 0; i < 34; ++i) j.ah[i] = st.hands[me][i];
+                        for (int i = 0; i < j.amcnt; ++i) j.amelds[i] = st.melds[me][i];
+                        int rs = red_suit_of_tile(pt);
+                        uint8_t aka_u = 0;
+                        if (rs >= 0 && ((j.a_aka >> rs) & 1)) { aka_u = (uint8_t)(1u << rs); j.a_aka &= ~aka_u; }
+                        if (is_ankan) {
+                            j.ah[pt] -= 4;
+                            j.amelds[j.amcnt++] = pack_meld(MELD_ANKAN, pt, pt, 0, aka_u, 0, 0);
+                        } else {
+                            j.ah[pt] -= 1;
+                            for (int i = 0; i < j.amcnt; ++i) {
+                                if (meld_type(j.amelds[i]) == MELD_PON && meld_base(j.amelds[i]) == pt) {
+                                    j.amelds[i] = pack_meld(MELD_KAKAN, pt, pt, meld_from_rel(j.amelds[i]), meld_aka_mask(j.amelds[i]) | aka_u, 0, 0);
+                                    break;
+                                }
+                            }
+                        }
+                        j.action_idx = (int8_t)push_act(P_ROLE_KAN, ti, 1, -1, a);
+                    }
+                    if (lmask[81] && num_t < PRISM_MAX_T) {
+                        int ti = num_t++;
+                        TransJob& j = s_jobs[ti];
+                        j.is_term = 1; j.is_kyuushu = 0; j.is_ron_win = 0; j.win_aka = 0;
+                        j.act_type = ACT_T_TSUMO; j.main_pt = (int8_t)st.last_draw_tile; j.source_rel = -1;
+                        j.dama_job_idx = -1;
+                        j.action_idx = (int8_t)push_act(P_ROLE_TSUMO, ti, 1, -1, 81);
+                    }
+                    if (lmask[83] && num_t < PRISM_MAX_T) {
+                        int ti = num_t++;
+                        TransJob& j = s_jobs[ti];
+                        j.is_term = 1; j.is_kyuushu = 1; j.is_ron_win = 0; j.win_aka = 0;
+                        j.act_type = ACT_T_KYUSHU; j.main_pt = -1; j.source_rel = -1;
+                        j.dama_job_idx = -1;
+                        j.action_idx = (int8_t)push_act(P_ROLE_KYUSHU, ti, 1, -1, 83);
+                    }
                 }
-                if (st.last_discard_aka) ma |= (uint8_t)(1u << suit);
-                if (use_red) { ma |= (uint8_t)(1u << suit); a_aka_base &= ~(1u << suit); }
-                uint8_t num = wt % 9;
-                if (cpos == 0 && num <= 5) f2 = (uint8_t)(wt + 3);
-                else if (cpos == 2 && num >= 3) f2 = (uint8_t)(wt - 3);
+            } else if (st.phase == PHASE_RESPONSE) {
+                int rel_src = ((int)st.turn_actor - me + 4) & 3;
+                uint8_t wt = st.last_discard_tile;
+                int t_pass = num_t++;
+                {
+                    TransJob& j = s_jobs[t_pass];
+                    j.is_term = 0; j.act_type = ACT_T_PASS; j.main_pt = -1; j.tile_sel = 1;
+                    j.call_disc_pt = -1; j.call_disc_aka = 0; j.source_rel = -1;
+                    j.tr_riichi_state = st.riichi[me]; j.declares_riichi = 0;
+                    j.amcnt = st.meld_cnt[me]; j.aomcnt = st.open_meld_cnt[me]; j.a_aka = st.hand_aka[me];
+                    j.dama_job_idx = -1;
+                    for (int i = 0; i < 34; ++i) j.ah[i] = st.hands[me][i];
+                    for (int i = 0; i < j.amcnt; ++i) j.amelds[i] = st.melds[me][i];
+                }
+                int a_pass = push_act(P_ROLE_PASS, t_pass, 1, -1, 84);
+                s_jobs[t_pass].action_idx = (int8_t)a_pass;
+
+                if (lmask[82] && num_t < PRISM_MAX_T) {
+                    int ti = num_t++;
+                    TransJob& j = s_jobs[ti];
+                    j.is_term = 1; j.is_kyuushu = 0; j.is_ron_win = 1; j.win_aka = st.last_discard_aka;
+                    j.act_type = ACT_T_RON; j.main_pt = (int8_t)wt; j.source_rel = (int8_t)rel_src;
+                    j.dama_job_idx = -1;
+                    j.action_idx = (int8_t)push_act(P_ROLE_RON, ti, 1, a_pass, 82);
+                }
+                if (lmask[46] && num_t < PRISM_MAX_T) {
+                    int ti = num_t++;
+                    TransJob& j = s_jobs[ti];
+                    j.is_term = 0; j.act_type = ACT_T_DAIMINKAN; j.main_pt = (int8_t)wt; j.tile_sel = 1;
+                    j.call_disc_pt = -1; j.call_disc_aka = 0; j.source_rel = (int8_t)rel_src;
+                    j.tr_riichi_state = 0; j.declares_riichi = 0;
+                    j.amcnt = st.meld_cnt[me] + 1; j.aomcnt = st.open_meld_cnt[me] + 1; j.a_aka = st.hand_aka[me];
+                    j.dama_job_idx = -1;
+                    for (int i = 0; i < 34; ++i) j.ah[i] = st.hands[me][i];
+                    j.ah[wt] -= 3;
+                    uint8_t ma = 0;
+                    int rs = red_suit_of_tile(wt);
+                    if (rs >= 0) {
+                        if (st.last_discard_aka) ma |= (uint8_t)(1u << rs);
+                        if ((j.a_aka >> rs) & 1) { ma |= (uint8_t)(1u << rs); j.a_aka &= ~(1u << rs); }
+                    }
+                    for (int i = 0; i < st.meld_cnt[me]; ++i) j.amelds[i] = st.melds[me][i];
+                    j.amelds[st.meld_cnt[me]] = pack_meld(MELD_DAIMINKAN, wt, wt, (uint8_t)rel_src, ma, 0, st.last_discard_aka);
+                    j.action_idx = (int8_t)push_act(P_ROLE_CALL, ti, 1, a_pass, 46);
+                }
+                for (int a = 38; a <= 45; ++a) {
+                    if (!lmask[a]) continue;
+                    bool is_pon = (a >= 44);
+                    bool use_red = is_pon ? (a == 45) : (a >= 41);
+                    uint8_t ah_b[34]; for (int i = 0; i < 34; ++i) ah_b[i] = st.hands[me][i];
+                    uint8_t a_aka_b = st.hand_aka[me], ma = 0, f1 = wt, f2 = 255, base_tile = wt, cpos = 0;
+                    if (is_pon) {
+                        ah_b[wt] -= 2;
+                        int rs = red_suit_of_tile(wt);
+                        if (rs >= 0) {
+                            if (st.last_discard_aka) ma |= (uint8_t)(1u << rs);
+                            if (use_red) { ma |= (uint8_t)(1u << rs); a_aka_b &= ~(1u << rs); }
+                        }
+                    } else {
+                        cpos = (uint8_t)((a - 38) % 3);
+                        base_tile = (uint8_t)(wt - cpos);
+                        uint8_t suit = wt / 9;
+                        for (int k = 0; k < 3; ++k) if (base_tile + k != wt) ah_b[base_tile + k]--;
+                        if (st.last_discard_aka) ma |= (uint8_t)(1u << suit);
+                        if (use_red) { ma |= (uint8_t)(1u << suit); a_aka_b &= ~(1u << suit); }
+                        uint8_t num = wt % 9;
+                        if (cpos == 0 && num <= 5) f2 = (uint8_t)(wt + 3);
+                        else if (cpos == 2 && num >= 3) f2 = (uint8_t)(wt - 3);
+                    }
+                    uint32_t amelds[4]; for (int i = 0; i < st.meld_cnt[me]; ++i) amelds[i] = st.melds[me][i];
+                    amelds[st.meld_cnt[me]] = pack_meld(is_pon ? MELD_PON : MELD_CHI, base_tile, wt, (uint8_t)rel_src, ma, cpos, st.last_discard_aka);
+                    int t_start = num_t;
+                    for (int dt = 0; dt < 34; ++dt) {
+                        if (ah_b[dt] == 0 || dt == f1 || dt == f2) continue;
+                        if (num_t >= PRISM_MAX_T) break;
+                        int rs_d = red_suit_of_tile((uint8_t)dt);
+                        bool has_red_d = (rs_d >= 0 && ((a_aka_b >> rs_d) & 1));
+                        bool d_aka = has_red_d && (ah_b[dt] == 1);
+                        int ti = num_t++;
+                        TransJob& j = s_jobs[ti];
+                        j.is_term = 0; j.act_type = is_pon ? ACT_T_PON : ACT_T_CHI;
+                        j.main_pt = (int8_t)(is_pon ? wt : base_tile); j.tile_sel = use_red ? 3 : 2;
+                        j.call_disc_pt = (int8_t)dt; j.call_disc_aka = d_aka ? 1 : 0;
+                        j.source_rel = (int8_t)rel_src; j.tr_riichi_state = 0; j.declares_riichi = 0;
+                        j.amcnt = st.meld_cnt[me] + 1; j.aomcnt = st.open_meld_cnt[me] + 1;
+                        j.a_aka = d_aka ? (uint8_t)(a_aka_b & ~(1u << rs_d)) : a_aka_b;
+                        j.dama_job_idx = -1;
+                        for (int i = 0; i < 34; ++i) j.ah[i] = ah_b[i];
+                        j.ah[dt]--;
+                        for (int i = 0; i < j.amcnt; ++i) j.amelds[i] = amelds[i];
+                        j.action_idx = -1;
+                    }
+                    if (num_t > t_start) {
+                        push_act(P_ROLE_CALL, t_start, num_t - t_start, a_pass, a);
+                    }
+                }
             }
 
-            uint32_t amelds[4]; for (int i = 0; i < st.meld_cnt[me]; ++i) amelds[i] = st.melds[me][i];
-            amelds[st.meld_cnt[me]] = pack_meld(
-                is_pon ? MELD_PON : MELD_CHI, base_tile, wt, (uint8_t)rel_src, ma, cpos, st.last_discard_aka);
+            s_num_t = num_t;
+            s_num_a = num_a;
+            atomicMax(&batch_maxes[0], n_ev);
+            atomicMax(&batch_maxes[1], num_t);
+            atomicMax(&batch_maxes[2], num_a);
+        }
+    }
+    __syncthreads();
+    if (!s_active) return;
 
-            int t_start = num_t;
-            for (int dt = 0; dt < 34; ++dt) {
-                if (ah_base[dt] == 0 || dt == f1 || dt == f2) continue;
-                if (num_t >= PRISM_MAX_T) break;
-                int rs_d = red_suit_of_tile((uint8_t)dt);
-                bool has_red_d = (rs_d >= 0 && ((a_aka_base >> rs_d) & 1));
-                // Emit non-red discard if holding non-red, or red discard if holding only red
-                ah_base[dt]--;
-                bool d_aka = has_red_d && (ah_base[dt] == 0);
-                uint8_t a_aka_d = d_aka ? (uint8_t)(a_aka_base & ~(1u << rs_d)) : a_aka_base;
-                int ti = num_t++;
-                write_nonterminal_trans(
-                    ti, is_pon ? ACT_T_PON : ACT_T_CHI, is_pon ? wt : base_tile,
-                    use_red ? 3 : 2, dt, d_aka, rel_src,
-                    ah_base, a_aka_d, amelds, (uint8_t)(st.meld_cnt[me] + 1), (uint8_t)(st.open_meld_cnt[me] + 1),
-                    0, false, dummy);
-                ah_base[dt]++;
+    // 10. ALL 32 threads process transitions in parallel!!
+    int num_t = s_num_t;
+    for (int ti = tid; ti < num_t; ti += 32) {
+        const TransJob& j = s_jobs[ti];
+        uint8_t* tc = trans_cat + ((size_t)r * PRISM_MAX_T + ti) * 18;
+        float*   ts = trans_sca + ((size_t)r * PRISM_MAX_T + ti) * 6;
+        float*   de = discard_exact + ((size_t)r * PRISM_MAX_T + ti) * 8;
+        int64_t* cd = trans_codes + ((size_t)r * PRISM_MAX_T + ti) * 39;
+
+        if (j.is_term) {
+            tc[0] = j.act_type;
+            tc[1] = (j.main_pt >= 0) ? (uint8_t)(s_p2c[j.main_pt] + 1) : 0;
+            tc[2] = 1;
+            tc[5] = (st.open_meld_cnt[me] == 0) ? 1 : 0;
+            if (!j.is_kyuushu) {
+                bool is_ron = (j.is_ron_win != 0);
+                uint8_t wt = (uint8_t)j.main_pt;
+                AgariResult r_vis = evaluate_player_agari(st, me, wt, is_ron, is_ron && st.is_chankan == 1, false, j.win_aka);
+                int vd = ((st.hand_aka[me] >> 0) & 1) + ((st.hand_aka[me] >> 1) & 1) + ((st.hand_aka[me] >> 2) & 1) + (is_ron ? j.win_aka : 0);
+                for (int i = 0; i < st.meld_cnt[me]; ++i) {
+                    uint8_t ma = meld_aka_mask(st.melds[me][i]);
+                    vd += ((ma >> 0) & 1) + ((ma >> 1) & 1) + ((ma >> 2) & 1);
+                }
+                for (int t = 0; t < 34; ++t) vd += s_owned_tot[t] * s_dora_t[t];
+                if (is_ron) vd += s_dora_t[wt];
+                if (r_vis.valid && r_vis.yakuman == 0) {
+                    r_vis.han = (uint8_t)(r_vis.han + vd);
+                    if (r_vis.han >= 5) r_vis.fu = 0;
+                    fill_payments(r_vis, (me == st.dealer) ? 1 : 0);
+                }
+                tc[14] = (r_vis.yakuman > 0) ? 0 : (r_vis.han > 13 ? 13 : r_vis.han);
+                tc[15] = encode_fu_prism(r_vis.han, r_vis.fu, r_vis.yakuman);
+                tc[16] = (r_vis.yakuman > 12) ? 12 : r_vis.yakuman;
+                tc[17] = (st.riichi[me] > 0) ? st.dora_cnt : 0;
+
+                if (j.action_idx >= 0) {
+                    float* wex = action_exact + ((size_t)r * PRISM_MAX_A + j.action_idx) * 10;
+                    int32_t af[4]; for (int k = 0; k < 4; ++k) af[k] = st.scores[k];
+                    int32_t sticks = (int32_t)st.kyotaku * 1000, gain = 0;
+                    bool pao = (r_vis.yakuman > 0) && (st.pao_daisangen[me] != 255 || st.pao_daisuushii[me] != 255);
+                    if (is_ron) {
+                        int32_t pay = r_vis.ron_pay + (int32_t)st.honba * 300;
+                        gain = pay + sticks; af[me] += gain; af[st.turn_actor] -= pay;
+                    } else if (me == st.dealer) {
+                        int32_t each = r_vis.tsumo_ko_pay + (int32_t)st.honba * 100;
+                        gain = each * 3 + sticks; af[me] += gain;
+                        for (int k = 0; k < 4; ++k) if (k != me) af[k] -= each;
+                    } else {
+                        int32_t op = r_vis.tsumo_oya_pay + (int32_t)st.honba * 100;
+                        int32_t kp = r_vis.tsumo_ko_pay + (int32_t)st.honba * 100;
+                        gain = op + kp * 2 + sticks; af[me] += gain;
+                        for (int k = 0; k < 4; ++k) if (k != me) af[k] -= (k == st.dealer) ? op : kp;
+                    }
+                    uint8_t rk[4]; compute_ranks(af, rk);
+                    bool ends = check_finishes_hanchan(st.kyoku, af, me == st.dealer, st.round_mode);
+                    wex[0] = ends ? 1.0f : 0.0f;
+                    wex[1] = ends ? TENHOU_UTIL[rk[me]] : 0.0f;
+                    wex[2 + rk[me]] = 1.0f;
+                    wex[6] = (float)gain / 10000.0f;
+                    wex[7] = (me == st.dealer && !ends) ? 1.0f : 0.0f;
+                    wex[8] = pao ? 1.0f : 0.0f;
+                    wex[9] = (st.riichi[me] > 0) ? 1.0f : 0.0f;
+                }
             }
-            if (num_t > t_start) {
-                add_action(P_ROLE_CALL, t_start, num_t - t_start, a_pass, a, nullptr);
+            cd[0] = 0;
+            for (int s = 0; s < 4; ++s) cd[1 + s] = 1 + s * 2 + (s == j.source_rel ? 1 : 0);
+            for (int ct = 0; ct < 34; ++ct) cd[5 + ct] = 9 + ((int)st.hands[me][s_c2p[ct]] * 2) * 10;
+        } else {
+            tc[0] = j.act_type;
+            tc[1] = (j.main_pt >= 0) ? (uint8_t)(s_p2c[j.main_pt] + 1) : 0;
+            tc[2] = j.tile_sel;
+            tc[3] = (j.call_disc_pt >= 0) ? (uint8_t)(s_p2c[j.call_disc_pt] + 1) : 0;
+            tc[4] = j.call_disc_aka;
+            tc[5] = (j.aomcnt == 0) ? 1 : 0;
+
+            uint8_t a_owned[34];
+            for (int i = 0; i < 34; ++i) a_owned[i] = j.ah[i];
+            int a_dora = ((j.a_aka >> 0) & 1) + ((j.a_aka >> 1) & 1) + ((j.a_aka >> 2) & 1);
+            for (int i = 0; i < j.amcnt; ++i) {
+                uint32_t m = j.amelds[i];
+                uint8_t mt = meld_type(m), bt = meld_base(m), ma = meld_aka_mask(m);
+                a_dora += ((ma >> 0) & 1) + ((ma >> 1) & 1) + ((ma >> 2) & 1);
+                if (mt == MELD_CHI) { a_owned[bt]++; a_owned[bt + 1]++; a_owned[bt + 2]++; }
+                else if (mt == MELD_PON) a_owned[bt] += 3;
+                else a_owned[bt] += 4;
+            }
+            for (int i = 0; i < 34; ++i) a_dora += a_owned[i] * s_dora_t[i];
+            tc[13] = (uint8_t)(a_dora > 23 ? 23 : a_dora);
+
+            int ld3 = 4 - (int)j.amcnt;
+            int sn = calc_shanten_normal(tbl, j.ah, ld3);
+            int sc = (j.amcnt == 0) ? calc_shanten_chiitoi(j.ah) : 99;
+            int sk = (j.amcnt == 0) ? calc_shanten_kokushi(j.ah) : 99;
+            int smin = sn;
+            if (sc < smin) smin = sc;
+            if (sk < smin) smin = sk;
+            if (smin < 0) smin = 0;
+            if (smin > 6) smin = 6;
+
+            uint64_t uke = calc_ukeire_mask(tbl, j.ah, ld3, smin, a_owned);
+            uint64_t wm  = (smin == 0) ? uke : 0ULL;
+            int live_u = 0, u_kinds = 0, w_kinds = 0;
+            for (int i = 0; i < 34; ++i) {
+                if ((uke >> i) & 1ULL) { u_kinds++; live_u += s_unseen[i]; }
+                if ((wm  >> i) & 1ULL) w_kinds++;
+            }
+
+            uint64_t riv = st.river_mask[me];
+            int disc_pt = (j.call_disc_pt >= 0) ? j.call_disc_pt : ((j.act_type == ACT_T_DAHAI || j.act_type == ACT_T_RIICHI_DAHAI) ? j.main_pt : -1);
+            if (disc_pt >= 0) riv |= (1ULL << disc_pt);
+            uint8_t fur = 0;
+            if (wm != 0ULL) {
+                bool wait_off = (st.phase == PHASE_RESPONSE && st.last_discard_tile < 34 && (((wm >> st.last_discard_tile) & 1ULL) != 0ULL));
+                if ((wm & riv) != 0ULL) fur = 1;
+                else if (disc_pt >= 0) {
+                    if ((st.furiten_temp[me] || st.furiten_riichi[me]) && st.riichi[me] > 0) fur = 3;
+                } else {
+                    if (st.furiten_temp[me] || st.furiten_riichi[me] || wait_off) fur = (st.riichi[me] > 0) ? 3 : 2;
+                }
+            }
+
+            tc[6]  = (uint8_t)(smin + 1);
+            tc[7]  = (uint8_t)((sn < 0 ? 0 : (sn > 8 ? 8 : sn)) + 1);
+            tc[8]  = (j.amcnt == 0) ? (uint8_t)((sc < 0 ? 0 : (sc > 6 ? 6 : sc)) + 1) : 0;
+            tc[9]  = (j.amcnt == 0) ? (uint8_t)((sk < 0 ? 0 : (sk > 13 ? 13 : sk)) + 1) : 0;
+            tc[10] = (uint8_t)(u_kinds > 34 ? 34 : u_kinds);
+            tc[11] = (uint8_t)(w_kinds > 13 ? 13 : w_kinds);
+            tc[12] = fur;
+
+            ts[0] = (float)live_u / 34.0f;
+            ts[1] = hit_within(s_total_unseen, live_u, 1);
+            ts[2] = hit_within(s_total_unseen, live_u, 2);
+            ts[3] = hit_within(s_total_unseen, live_u, 3);
+
+            uint8_t wclass[34];
+            for (int i = 0; i < 34; ++i) wclass[i] = 0;
+            if (wm != 0ULL) {
+                int l_ry = 0, l_ty = 0;
+                bool ron_blk = (fur == 1 || fur == 3);
+                project_tenpai_waits(
+                    st, me, j.ah, j.a_aka, j.amelds, j.amcnt, j.aomcnt,
+                    wm, s_unseen, s_unseen_aka,
+                    j.tr_riichi_state, j.declares_riichi != 0, ron_blk,
+                    de, wclass, l_ry, l_ty);
+                ts[4] = (float)l_ry / 16.0f;
+                ts[5] = (float)l_ty / 16.0f;
+            }
+
+            cd[0] = 0;
+            for (int s = 0; s < 4; ++s) cd[1 + s] = 1 + s * 2 + (s == j.source_rel ? 1 : 0);
+            for (int ct = 0; ct < 34; ++ct) {
+                uint8_t pt = s_c2p[ct];
+                int ac = (int)j.ah[pt];
+                int uk = (int)((uke >> pt) & 1ULL);
+                int wc = (int)wclass[pt];
+                int ds = (pt == disc_pt) ? 1 : 0;
+                cd[5 + ct] = 9 + ((ac * 2 + uk) * 5 + wc) * 2 + ds;
             }
         }
     }
+    __syncthreads();
 
-    // Zero unused action slots
-    for (int ai = num_a; ai < PRISM_MAX_A; ++ai) {
-        action_valid[(size_t)b * PRISM_MAX_A + ai] = 0;
-        action_role[(size_t)b * PRISM_MAX_A + ai] = P_ROLE_PASS;
-        action_t_start[(size_t)b * PRISM_MAX_A + ai] = 0;
-        action_t_cnt[(size_t)b * PRISM_MAX_A + ai] = 0;
-        action_base[(size_t)b * PRISM_MAX_A + ai] = -1;
+    // 11. Fill RiichiExact[0..5] = discard_exact[riichi][2..7] - discard_exact[dama][2..7]
+    for (int ti = tid; ti < num_t; ti += 32) {
+        const TransJob& j = s_jobs[ti];
+        if (j.dama_job_idx >= 0 && j.action_idx >= 0) {
+            const float* r_de = discard_exact + ((size_t)r * PRISM_MAX_T + ti) * 8;
+            const float* d_de = discard_exact + ((size_t)r * PRISM_MAX_T + j.dama_job_idx) * 8;
+            float* rex = action_exact + ((size_t)r * PRISM_MAX_A + j.action_idx) * 10;
+            for (int k = 0; k < 6; ++k) rex[k] = r_de[2 + k] - d_de[2 + k];
+        }
     }
-
-    atomicMax(&batch_maxes[0], n_ev);
-    atomicMax(&batch_maxes[1], num_t);
-    atomicMax(&batch_maxes[2], num_a);
 }

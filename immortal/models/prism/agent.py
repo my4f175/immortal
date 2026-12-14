@@ -1,4 +1,4 @@
-"""GPU-native Epsilon-Prism v2 Agent operating directly on ImmortalEnv GPU tensors (zero CPU copy!)."""
+"""Ultra-fast GPU-native Epsilon-Prism v2 Agent for ImmortalEnv (warp-parallel tokenizer + fused CUDA Rel-SDPA)."""
 from __future__ import annotations
 
 import pathlib
@@ -31,11 +31,11 @@ def _get_tok_kernel():
                 CSRC_DIR / "legal.cuh",
             ],
         )
-    return _TOK_MOD.kernel("prism_tokenize_kernel", "p" * 27 + "i")
+    return _TOK_MOD.kernel("prism_tokenize_warp_kernel", "p" * 28 + "ii")
 
 
 class PrismV2Agent:
-    """High-throughput GPU Epsilon-Prism v2 inference agent for ImmortalEnv."""
+    """High-throughput GPU Epsilon-Prism v2 inference agent supporting full-batch & subset-seat execution."""
 
     def __init__(
         self,
@@ -43,16 +43,17 @@ class PrismV2Agent:
         max_batch: int = 2048,
         device: str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
+        use_fused_cuda: bool = True,
     ):
         self.device = torch.device(device)
         self.dtype = dtype
         self.max_batch = max_batch
+        self.use_fused_cuda = use_fused_cuda
         self.net = PrismV2Network.from_checkpoint(ckpt_dir, device=device, dtype=dtype)
         self._k_tok = _get_tok_kernel()
         _, tables, _ = _get_sim_runtime()
         self._sk, self._hk, self._sv, self._hv = tables
 
-        # Pre-allocate reusable GPU workspace buffers (zero malloc per step!)
         B = max_batch
         S = FIXED_TOKENS + PRISM_MAX_E
         self.round_cat = torch.empty((B, 1, 21), dtype=torch.uint8, device=self.device)
@@ -76,46 +77,62 @@ class PrismV2Agent:
         self.action_exact = torch.empty((B, PRISM_MAX_A, 10), dtype=torch.float32, device=self.device)
         self.action_env_id = torch.empty((B, PRISM_MAX_A), dtype=torch.int32, device=self.device)
         self.batch_maxes = torch.empty((3,), dtype=torch.int32, device=self.device)
+        self._dummy_ids = torch.empty((1,), dtype=torch.int32, device=self.device)
 
-        # Cached pending Riichi discard per env (since Prism picks RIICHI_DAHAI(tile) in 1 step,
-        # while ImmortalEnv does 37(RIICHI) -> tile in 2 steps!)
+        # Indexed by env slot [0..env.num_envs-1]
         self.pending_riichi_discard = torch.full((B,), -1, dtype=torch.int32, device=self.device)
 
-    def reset_state(self, B: Optional[int] = None) -> None:
-        if B is None:
+    def reset_state(self, slot_ids: Optional[torch.Tensor] = None) -> None:
+        if slot_ids is None:
             self.pending_riichi_discard.fill_(-1)
-        else:
-            self.pending_riichi_discard[:B].fill_(-1)
+        elif slot_ids.numel() > 0:
+            self.pending_riichi_discard[slot_ids.long()] = -1
 
     @torch.no_grad()
-    def act(self, env: ImmortalEnv) -> torch.Tensor:
-        """Select greedy optimal ImmortalEnv action [B] int32 for every active table on GPU."""
-        B = env.num_envs
-        assert B <= self.max_batch
+    def act_subset(self, env: ImmortalEnv, env_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Select optimal ImmortalEnv actions for `env_ids` (or all B envs if env_ids is None)."""
+        if env_ids is None:
+            M = env.num_envs
+            use_ids = 0
+            ids_t = self._dummy_ids
+            pend_view = self.pending_riichi_discard[:M]
+            done_view = env.done
+        else:
+            M = int(env_ids.numel())
+            if M == 0:
+                return torch.empty((0,), dtype=torch.int32, device=self.device)
+            use_ids = 1
+            ids_t = env_ids.to(device=self.device, dtype=torch.int32).contiguous()
+            ids_l = ids_t.long()
+            pend_view = self.pending_riichi_discard[ids_l]
+            done_view = env.done[ids_l]
 
-        # 1. Run GPU tokenizer kernel directly over env.states
+        assert M <= self.max_batch
+
+        # Zero workspace slices for M rows (< 0.1 ms)
         self.batch_maxes.zero_()
-        self.round_cat[:B].zero_()
-        self.seat_cat[:B].zero_()
-        self.tile_cat[:B].zero_()
-        self.event_cat[:B].zero_()
-        self.event_sca[:B].zero_()
-        self.token_mask[:B].zero_()
-        self.rel_attr[:B].zero_()
-        self.trans_cat[:B].zero_()
-        self.trans_sca[:B].zero_()
-        self.discard_exact[:B].zero_()
-        self.trans_codes[:B].zero_()
-        self.action_valid[:B].zero_()
-        self.action_role[:B].fill_(7)
-        self.action_t_start[:B].zero_()
-        self.action_t_cnt[:B].zero_()
-        self.action_base[:B].fill_(-1)
-        self.action_exact[:B].zero_()
-        grid = (B + 255) // 256
+        self.round_cat[:M].zero_()
+        self.seat_cat[:M].zero_()
+        self.tile_cat[:M].zero_()
+        self.event_cat[:M].zero_()
+        self.event_sca[:M].zero_()
+        self.token_mask[:M].zero_()
+        self.rel_attr[:M].zero_()
+        self.trans_cat[:M].zero_()
+        self.trans_sca[:M].zero_()
+        self.discard_exact[:M].zero_()
+        self.trans_codes[:M].zero_()
+        self.action_valid[:M].zero_()
+        self.action_role[:M].fill_(7)
+        self.action_t_start[:M].zero_()
+        self.action_t_cnt[:M].zero_()
+        self.action_base[:M].fill_(-1)
+        self.action_exact[:M].zero_()
+
+        # 1. Warp-parallel GPU tokenizer: 1 warp (32 threads) per active table across all 128 SMs!
         self._k_tok(
-            grid, 256,
-            env.states, env.legal_action_mask,
+            M, 32,
+            env.states, env.legal_action_mask, ids_t,
             self._sk, self._hk, self._sv, self._hv,
             self.round_cat, self.round_sca,
             self.seat_cat, self.seat_sca,
@@ -128,56 +145,58 @@ class PrismV2Agent:
             self.action_t_start, self.action_t_cnt,
             self.action_base, self.action_exact,
             self.action_env_id, self.batch_maxes,
-            B,
+            use_ids, M,
         )
 
-        # Read dynamic max (E, T, A) for tight slicing (1 tiny 12-byte sync)
         mx = self.batch_maxes.cpu().tolist()
         E = max(mx[0], 0)
         T = max(mx[1], 1)
         A = max(mx[2], 1)
         S = FIXED_TOKENS + E
 
-        # 2. Forward PrismV2Network on tightly sliced GPU batch!
+        # 2. Forward PrismV2Network (with fused CUDA Relation-SDPA!)
         scores = self.net.forward_scores(
-            self.round_cat[:B],
-            self.round_sca[:B].to(self.dtype),
-            self.seat_cat[:B],
-            self.seat_sca[:B].to(self.dtype),
-            self.tile_cat[:B],
-            self.event_cat[:B, :E],
-            self.event_sca[:B, :E].to(self.dtype),
-            self.token_mask[:B, :S].bool(),
-            self.rel_attr[:B, :S],
-            self.trans_cat[:B, :T],
-            self.trans_sca[:B, :T].to(self.dtype),
-            self.discard_exact[:B, :T],
-            self.trans_codes[:B, :T],
-            self.action_valid[:B, :A].bool(),
-            self.action_role[:B, :A],
-            self.action_t_start[:B, :A],
-            self.action_t_cnt[:B, :A],
-            self.action_base[:B, :A],
-            self.action_exact[:B, :A],
-        )  # [B, A]
+            self.round_cat[:M],
+            self.round_sca[:M].to(self.dtype),
+            self.seat_cat[:M],
+            self.seat_sca[:M].to(self.dtype),
+            self.tile_cat[:M],
+            self.event_cat[:M, :E],
+            self.event_sca[:M, :E].to(self.dtype),
+            self.token_mask[:M, :S].bool(),
+            self.rel_attr[:M, :S],
+            self.trans_cat[:M, :T],
+            self.trans_sca[:M, :T].to(self.dtype),
+            self.discard_exact[:M, :T],
+            self.trans_codes[:M, :T],
+            self.action_valid[:M, :A].bool(),
+            self.action_role[:M, :A],
+            self.action_t_start[:M, :A],
+            self.action_t_cnt[:M, :A],
+            self.action_base[:M, :A],
+            self.action_exact[:M, :A],
+            use_fused_cuda=self.use_fused_cuda,
+        )
 
-        best_ai = scores.argmax(dim=1)  # [B]
-        chosen_raw = self.action_env_id[:B].gather(1, best_ai.unsqueeze(1)).squeeze(1)  # [B] int32
+        best_ai = scores.argmax(dim=1)
+        chosen_raw = self.action_env_id[:M].gather(1, best_ai.unsqueeze(1)).squeeze(1)
 
-        # Handle RIICHI_DAHAI (100 + tile_action) -> emit 37 now & cache tile_action for next step!
-        has_valid = self.action_valid[:B, 0].bool()
+        has_valid = self.action_valid[:M, 0].bool()
         is_riichi_pick = has_valid & (chosen_raw >= 100)
         out_act = torch.where(is_riichi_pick, torch.full_like(chosen_raw, 37), chosen_raw)
 
-        # For rows in PHASE_RIICHI_DISCARD (has_valid == False and pending_riichi_discard >= 0), emit cached tile!
-        pend = self.pending_riichi_discard[:B]
-        use_pend = (~has_valid) & (pend >= 0)
-        out_act = torch.where(use_pend, pend, out_act)
+        use_pend = (~has_valid) & (pend_view >= 0)
+        out_act = torch.where(use_pend, pend_view, out_act)
 
-        # Update pending cache
-        new_pend = torch.where(is_riichi_pick, chosen_raw - 100, torch.where(use_pend, torch.full_like(pend, -1), pend))
-        self.pending_riichi_discard[:B].copy_(new_pend)
+        new_pend = torch.where(is_riichi_pick, chosen_raw - 100, torch.where(use_pend, torch.full_like(pend_view, -1), pend_view))
+        if env_ids is None:
+            self.pending_riichi_discard[:M].copy_(new_pend)
+        else:
+            self.pending_riichi_discard[ids_t.long()] = new_pend
 
-        # Fallback for done rows -> 84
-        out_act = torch.where(env.done.bool(), torch.full_like(out_act, 84), out_act)
+        out_act = torch.where(done_view.bool(), torch.full_like(out_act, 84), out_act)
         return out_act
+
+    @torch.no_grad()
+    def act(self, env: ImmortalEnv) -> torch.Tensor:
+        return self.act_subset(env, None)

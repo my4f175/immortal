@@ -9,7 +9,34 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from immortal.cuda.runtime import load_cu_file
 from immortal.models.prism.loader import load_prism_checkpoint
+
+_REL_SDPA_MOD = None
+_REL_SDPA_KERNEL = None
+_REL_SDPA_BF16_KERNEL = None
+_RMS_NORM_BF16_KERNEL = None
+
+def _ensure_rel_sdpa_mod():
+    global _REL_SDPA_MOD, _REL_SDPA_KERNEL, _REL_SDPA_BF16_KERNEL, _RMS_NORM_BF16_KERNEL
+    if _REL_SDPA_MOD is None:
+        csrc = Path(__file__).resolve().parents[2] / "cuda/csrc/prism_rel_sdpa.cu"
+        _REL_SDPA_MOD = load_cu_file(csrc)
+        _REL_SDPA_KERNEL = _REL_SDPA_MOD.kernel("prism_rel_sdpa_kernel", "ppppppppiii")
+        _REL_SDPA_BF16_KERNEL = _REL_SDPA_MOD.kernel("prism_rel_sdpa_bf16_kernel", "pppppppiiii")
+        _RMS_NORM_BF16_KERNEL = _REL_SDPA_MOD.kernel("rms_norm_bf16_d256_kernel", "pppfi")
+
+def _get_rel_sdpa_kernel():
+    _ensure_rel_sdpa_mod()
+    return _REL_SDPA_KERNEL
+
+def _get_rel_sdpa_bf16_kernel():
+    _ensure_rel_sdpa_mod()
+    return _REL_SDPA_BF16_KERNEL
+
+def _get_rms_norm_bf16_kernel():
+    _ensure_rel_sdpa_mod()
+    return _RMS_NORM_BF16_KERNEL
 from immortal.models.prism.schema import (
     EVENT_LAYOUT,
     FIXED_TOKENS,
@@ -126,6 +153,54 @@ class PrismEncoderLayer(nn.Module):
         self.upBias = nn.Parameter(torch.empty(ffn))
         self.down = nn.Parameter(torch.empty(hidden, ffn))
         self.downBias = nn.Parameter(torch.empty(hidden))
+
+    def forward_fused(
+        self,
+        x: torch.Tensor,           # [B, S, H]
+        mask_u8: torch.Tensor,     # [B, S] uint8
+        rel_attr: torch.Tensor,    # [B, S, 9] uint8
+        tile_rel_u8: torch.Tensor, # [34, 34] uint8
+        queries: int,
+    ) -> torch.Tensor:
+        B, S, _ = x.shape
+        xn = rms_norm(x, self.attentionNorm, self.eps)
+        A = self.attention
+        if x.dtype == torch.bfloat16 and self.heads == 8 and self.head_dim == 16:
+            out = torch.empty((B, queries, A), dtype=torch.bfloat16, device=x.device)
+            if queries == S:
+                qkv = F.linear(xn, self.qkv, self.qkvBias).contiguous()  # [B, S, 768] bf16
+                _get_rel_sdpa_bf16_kernel()(
+                    (B, 8, 1), (160, 1, 1),
+                    qkv, qkv, mask_u8.contiguous(), rel_attr.contiguous(),
+                    self.relation.contiguous(), tile_rel_u8, out,
+                    B, queries, S, 1,
+                )
+            else:
+                q = F.linear(xn[:, :queries], self.qkv[:A], self.qkvBias[:A]).contiguous()
+                kv = F.linear(xn, self.qkv[A:], self.qkvBias[A:]).contiguous()
+                _get_rel_sdpa_bf16_kernel()(
+                    (B, 8, 1), (160, 1, 1),
+                    q, kv, mask_u8.contiguous(), rel_attr.contiguous(),
+                    self.relation.contiguous(), tile_rel_u8, out,
+                    B, queries, S, 0,
+                )
+        else:
+            q = F.linear(xn[:, :queries], self.qkv[:A], self.qkvBias[:A]).view(B, queries, self.heads, self.head_dim).float().contiguous()
+            kv = F.linear(xn, self.qkv[A:], self.qkvBias[A:])
+            k, v = kv.split(A, dim=-1)
+            k = k.view(B, S, self.heads, self.head_dim).float().contiguous()
+            v = v.view(B, S, self.heads, self.head_dim).float().contiguous()
+            out_f = torch.empty((B, queries, self.heads, self.head_dim), dtype=torch.float32, device=x.device)
+            _get_rel_sdpa_kernel()(
+                (B, self.heads, 1), (160, 1, 1),
+                q, k, v, mask_u8.contiguous(), rel_attr.contiguous(),
+                self.relation.contiguous(), tile_rel_u8, out_f,
+                B, queries, S,
+            )
+            out = out_f.view(B, queries, A).to(x.dtype)
+        res = x[:, :queries] + F.linear(out, self.output, self.outputBias)
+        h = F.silu(F.linear(rms_norm(res, self.ffnNorm, self.eps), self.up, self.upBias))
+        return res + F.linear(h, self.down, self.downBias)
 
     def forward(
         self,
@@ -322,7 +397,9 @@ class PrismV2Network(nn.Module):
         self.discardValue = PrismDiscardValue(hidden, gate, self.eps)
         self.gates = PrismValueGraphHead(hidden, gate, self.eps)
 
-        self.register_buffer("tile_rel_table", build_tile_relation_table(), persistent=False)
+        tr = build_tile_relation_table()
+        self.register_buffer("tile_rel_table", tr, persistent=False)
+        self.register_buffer("tile_rel_u8", tr.to(torch.uint8).contiguous(), persistent=False)
 
     @classmethod
     def from_checkpoint(cls, ckpt_dir: str | Path, device: str = "cuda", dtype: torch.dtype = torch.bfloat16) -> "PrismV2Network":
@@ -483,21 +560,22 @@ class PrismV2Network(nn.Module):
         action_t_cnt: torch.Tensor,   # [B, A] int64 (number of transitions, 1..11)
         action_base: torch.Tensor,    # [B, A] int64 (base action idx in 0..A-1, or -1)
         action_exact: torch.Tensor,   # [B, A, 10] fp32
+        use_fused_cuda: bool = True,
     ) -> torch.Tensor:
         """Compute exact ValueGraphHead scores [B, A] (FP32) matching Epsilon-Prism v2."""
         B, S = token_mask.shape
         x = self.stateEmbedding(round_cat, round_sca, seat_cat, seat_sca, tile_cat, event_cat, event_sca)
 
-        # Compute relation bias codes [B, S, S, 7] once, sum bias tables per encoder layer
-        rc = self.compute_relation_codes(rel_attr)  # [B, S, S, 7]
-
-        # Layer 0: all S tokens as queries
-        rel0 = self.encoders[0].relation[rc].sum(dim=-2).permute(0, 3, 1, 2).contiguous()  # [B, 8, S, S]
-        x = self.encoders[0](x, token_mask, rel0, queries=S)
-
-        # Layer 1 (final): only first 39 fixed tokens as queries!
-        rel1 = self.encoders[1].relation[rc[:, :FIXED_TOKENS]].sum(dim=-2).permute(0, 3, 1, 2).contiguous()
-        states = self.encoders[1](x, token_mask, rel1, queries=FIXED_TOKENS)
+        if use_fused_cuda and S <= 160:
+            mask_u8 = token_mask.to(torch.uint8)
+            x = self.encoders[0].forward_fused(x, mask_u8, rel_attr, self.tile_rel_u8, queries=S)
+            states = self.encoders[1].forward_fused(x, mask_u8, rel_attr, self.tile_rel_u8, queries=FIXED_TOKENS)
+        else:
+            rc = self.compute_relation_codes(rel_attr)
+            rel0 = self.encoders[0].relation[rc].sum(dim=-2).permute(0, 3, 1, 2).contiguous()
+            x = self.encoders[0](x, token_mask, rel0, queries=S)
+            rel1 = self.encoders[1].relation[rc[:, :FIXED_TOKENS]].sum(dim=-2).permute(0, 3, 1, 2).contiguous()
+            states = self.encoders[1](x, token_mask, rel1, queries=FIXED_TOKENS)
         states = rms_norm(states, self.finalNorm_gain, self.eps)  # [B, 39, H]
         h_round = states[:, 0, :]  # [B, H]
 
@@ -507,22 +585,28 @@ class PrismV2Network(nn.Module):
         z_fp32 = z.float()
 
         # Aggregate transition representations e_a [B, A, H] for each action a
+        # Fast path: >98% of actions have action_t_cnt == 1 -> direct gather [B, A, H], ZERO [B, A, 11, H] blowup!
         A = action_valid.shape[1]
         device = states.device
-        # Vectorized aggregation over max_k = max(action_t_cnt) (typically 1 on turn, <=11 on chi/pon)
-        max_k = int(action_t_cnt.max().item()) if A > 0 else 1
-        max_k = max(max_k, 1)
-        k_offs = torch.arange(max_k, device=device).view(1, 1, max_k)  # [1, 1, K]
-        k_mask = k_offs < action_t_cnt.unsqueeze(-1)  # [B, A, K]
         T_max = z.shape[1]
-        t_idx = (action_t_start.unsqueeze(-1) + k_offs).clamp(0, max(T_max - 1, 0))  # [B, A, K]
+        b_idx2 = torch.arange(B, device=device).unsqueeze(1)
+        t_first = action_t_start.clamp(0, max(T_max - 1, 0))
+        e_act = z_fp32[b_idx2, t_first]  # [B, A, H]
+        e_act = torch.where((action_t_cnt > 0).unsqueeze(-1), e_act, torch.zeros_like(e_act))
 
-        b_idx = torch.arange(B, device=device).view(B, 1, 1)
-        b_logits = B_vals[b_idx, t_idx] / PrismValueGraphHead.TAU  # [B, A, K]
-        b_logits = b_logits.masked_fill(~k_mask, -1e9)
-        w = torch.softmax(b_logits, dim=-1) * k_mask.float()  # [B, A, K]
-        z_sel = z_fp32[b_idx, t_idx]  # [B, A, K, H]
-        e_act = (z_sel * w.unsqueeze(-1)).sum(dim=2)  # [B, A, H]
+        multi_mask = action_valid & (action_t_cnt > 1)
+        mb, ma = torch.where(multi_mask)
+        if mb.numel() > 0:
+            m_cnt = action_t_cnt[mb, ma]  # [M_multi]
+            max_k = int(m_cnt.max().item())
+            k_offs = torch.arange(max_k, device=device).unsqueeze(0)  # [1, K]
+            k_mask = k_offs < m_cnt.unsqueeze(-1)  # [M_multi, K]
+            t_idx = (action_t_start[mb, ma].unsqueeze(-1) + k_offs).clamp(0, max(T_max - 1, 0))
+            b_logits = B_vals[mb.unsqueeze(-1), t_idx] / PrismValueGraphHead.TAU
+            b_logits = b_logits.masked_fill(~k_mask, -1e9)
+            w = torch.softmax(b_logits, dim=-1) * k_mask.float()
+            e_multi = (z_fp32[mb.unsqueeze(-1), t_idx] * w.unsqueeze(-1)).sum(dim=1)
+            e_act[mb, ma] = e_multi
 
         # Compute turn-level discard representation e_bar for KAN/TSUMO/KYUSHU gates:
         #   e_bar = sum_{discard actions} softmax(B / tau) * e_a
