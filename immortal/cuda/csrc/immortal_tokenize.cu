@@ -1,0 +1,697 @@
+#include "state.cuh"
+#include "legal.cuh"
+
+// =========================================================================
+// Ultra-fast Warp-Parallel GPU Tokenizer for ImmortalNet (Actor + Oracle CTDE)
+//
+// Launches 1 warp (32 threads) per table row b in [0..M-1].
+// Unlike prism_tokenize.cu, skips all Kx CandidateLayer / Transition ukeire loops,
+// targeting ~0.15 ms for B=1024 on RTX 4090!
+//
+// Outputs:
+//   Actor tokens (strictly decentralized, zero hidden opponent info):
+//     round_cat   [M, 1, 21]       uint8
+//     round_sca   [M, 1, 2]        float32   (draws_left/70, kyotaku/5)
+//     seat_cat    [M, 4, 16]       uint8
+//     seat_sca    [M, 4, 4]        float32   (score/1e4-2.5, diff/1e4, is_dealer, rank/3)
+//     tile_cat    [M, 34, 21]      uint8     (tile, hand, aka, drawn, vis, unseen, dora,
+//                                             unseen_aka, own_river, safety[3], yakuhai[4],
+//                                             cur_wait, leg_disc, leg_aka, leg_riichi, leg_kan)
+//     event_cat   [M, MAX_E, 12]   uint8     (sliding window of last MAX_E events)
+//     event_sca   [M, MAX_E, 1]    float32
+//     token_mask  [M, 39 + MAX_E]  uint8
+//     rel_attr    [M, 39 + MAX_E, 9] uint8
+//     last_tile   [M]              int64     (0..33 target tile for response/agari)
+//     round_meta  [M, 4]           int32     (kyoku, honba, kyotaku, round_seq)
+//     batch_max_e [1]              int32
+//
+//   Oracle CTDE features & Aux supervision targets (when extract_oracle != 0):
+//     Strictly NO future live-wall tiles! Only currently determined hidden hands & waits.
+//     oracle_tile [M, 34, 12]      float32   (3 opps x [hand_cnt/4, aka, is_wait, meld_cnt/4])
+//     oracle_seat [M, 3, 6]        float32   (3 opps x [is_tenpai, wait_cnt/9, hid_dora/6,
+//                                             is_furiten, is_menzen, shanten/6])
+//     aux_tenpai  [M, 3]           float32   (binary opponent tenpai)
+//     aux_wait    [M, 3, 34]       float32   (binary opponent wait mask)
+//     aux_danger  [M, 3, 34]       float32   (exact ron_pay / 10000.0 if deal-in, else 0)
+// =========================================================================
+
+static constexpr int IMM_MAX_E = 65;
+static constexpr int IMM_FIXED = 39;
+static constexpr int IMM_MAX_S = IMM_FIXED + IMM_MAX_E;  // 104 (multiple of 8)
+
+extern "C" __global__ void immortal_read_round_meta_kernel(
+    const TableState* __restrict__ states,
+    int32_t*          __restrict__ kyoku_out,
+    int32_t*          __restrict__ honba_out,
+    int32_t*          __restrict__ kyotaku_out,
+    int32_t*          __restrict__ round_seq_out,
+    int B) {
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    const TableState& st = states[b];
+    kyoku_out[b]     = (int32_t)st.kyoku;
+    honba_out[b]     = (int32_t)st.honba;
+    kyotaku_out[b]   = (int32_t)st.kyotaku;
+    round_seq_out[b] = (int32_t)st.round_seq;
+}
+
+extern "C" __global__ void immortal_tokenize_warp_kernel(
+    const TableState* __restrict__ states,
+    const uint8_t*    __restrict__ legal_masks,     // [B_total, 85]
+    const int32_t*    __restrict__ env_ids,         // [M] if use_env_ids else dummy
+    const uint8_t*    __restrict__ sk,
+    const uint8_t*    __restrict__ hk,
+    const uint8_t*    __restrict__ sv,
+    const uint8_t*    __restrict__ hv,
+    // Actor outputs
+    uint8_t*  __restrict__ round_cat,               // [M, 1, 21]
+    float*    __restrict__ round_sca,               // [M, 1, 2]
+    uint8_t*  __restrict__ seat_cat,                // [M, 4, 16]
+    float*    __restrict__ seat_sca,                // [M, 4, 4]
+    uint8_t*  __restrict__ tile_cat,                // [M, 34, 21]
+    uint8_t*  __restrict__ event_cat,               // [M, IMM_MAX_E, 12]
+    float*    __restrict__ event_sca,               // [M, IMM_MAX_E, 1]
+    uint8_t*  __restrict__ token_mask,              // [M, IMM_MAX_S]
+    uint8_t*  __restrict__ rel_attr,                // [M, IMM_MAX_S, 9]
+    int64_t*  __restrict__ last_tile,               // [M]
+    int32_t*  __restrict__ round_meta,              // [M, 4]
+    int32_t*  __restrict__ batch_max_e,             // [1]
+    // Oracle + Aux outputs (ignored if extract_oracle == 0)
+    float*    __restrict__ oracle_tile,             // [M, 34, 12]
+    float*    __restrict__ oracle_seat,             // [M, 3, 6]
+    float*    __restrict__ aux_tenpai,              // [M, 3]
+    float*    __restrict__ aux_wait,                // [M, 3, 34]
+    float*    __restrict__ aux_danger,              // [M, 3, 34]
+    int M,
+    int use_env_ids,
+    int extract_oracle) {
+
+    int b = blockIdx.x;
+    if (b >= M) return;
+    int lane = threadIdx.x;  // 0..31
+
+    int env_b = use_env_ids ? env_ids[b] : b;
+    const TableState& st = states[env_b];
+    const uint8_t* leg = legal_masks + (size_t)env_b * NUM_ACTIONS;
+    ShantenTables tbl{sk, hk, sv, hv};
+
+    int p = (int)st.current_player;
+    if (p < 0 || p > 3) p = 0;
+
+    // Shared scratch per warp
+    __shared__ uint8_t  s_vis[34];
+    __shared__ uint8_t  s_dora[34];
+    __shared__ uint8_t  s_aka_vis[3];
+    __shared__ uint8_t  s_safety[3][34];
+    __shared__ uint8_t  s_riichi_ev[4];     // 1-based event index within window (0=none)
+    __shared__ uint8_t  s_last_disc_ev[4];  // 1-based event index within window (0=none)
+    __shared__ uint8_t  s_disc_cnt[4];
+    __shared__ uint8_t  s_riichi_leg[34];
+    __shared__ uint8_t  s_ranks[4];
+    __shared__ int      s_ev_start;
+    __shared__ int      s_ev_len;
+
+    // Zero shared buffers in parallel
+    for (int i = lane; i < 34; i += 32) {
+        s_vis[i] = 0;
+        s_dora[i] = 0;
+        s_riichi_leg[i] = 0;
+        s_safety[0][i] = 0;
+        s_safety[1][i] = 0;
+        s_safety[2][i] = 0;
+    }
+    if (lane < 4) {
+        s_riichi_ev[lane] = 0;
+        s_last_disc_ev[lane] = 0;
+        s_disc_cnt[lane] = 0;
+    }
+    if (lane < 3) s_aka_vis[lane] = 0;
+    __syncwarp();
+
+    // Lane 0 computes visibility, dora, event window, safety, ranks, and riichi discard flags
+    if (lane == 0) {
+        // Round meta for StreamingGRP
+        int32_t* rm = round_meta + b * 4;
+        rm[0] = (int32_t)st.kyoku;
+        rm[1] = (int32_t)st.honba;
+        rm[2] = (int32_t)st.kyotaku;
+        rm[3] = (int32_t)st.round_seq;
+
+        // Visible tiles from own hand
+        for (int t = 0; t < 34; ++t) s_vis[t] = st.hands[p][t];
+        for (int s = 0; s < 3; ++s) if ((st.hand_aka[p] >> s) & 1) s_aka_vis[s] = 1;
+
+        // Revealed dora indicators
+        int dcnt = (int)st.dora_cnt;
+        for (int d = 0; d < dcnt; ++d) {
+            uint8_t phys = st.wall[4 + d * 2];
+            uint8_t ind = phys >> 2;
+            s_vis[ind]++;
+            if (is_red_phys(phys)) {
+                int rs = red_suit_of_tile(ind);
+                if (rs >= 0) s_aka_vis[rs] = 1;
+            }
+            s_dora[dora_next(ind)]++;
+        }
+
+        // Open melds & discards visibility across all 4 seats
+        for (int seat = 0; seat < 4; ++seat) {
+            int mc = (int)st.meld_cnt[seat];
+            for (int m = 0; m < mc; ++m) {
+                uint32_t mm = st.melds[seat][m];
+                uint8_t mt = meld_type(mm);
+                uint8_t bt = meld_base(mm);
+                uint8_t ct = meld_called(mm);
+                uint8_t ak = meld_aka_mask(mm);
+                for (int s = 0; s < 3; ++s) if ((ak >> s) & 1) s_aka_vis[s] = 1;
+                if (mt == MELD_CHI) {
+                    s_vis[bt]++; s_vis[bt + 1]++; s_vis[bt + 2]++;
+                    if (s_vis[ct] > 0) s_vis[ct]--;  // already counted in discarder's river below
+                } else if (mt == MELD_PON) {
+                    s_vis[bt] += 2;
+                } else if (mt == MELD_DAIMINKAN) {
+                    s_vis[bt] += 3;
+                } else if (mt == MELD_KAKAN) {
+                    s_vis[bt] += 3;
+                } else if (mt == MELD_ANKAN) {
+                    s_vis[bt] += 4;
+                }
+            }
+            int dc = (int)st.discard_cnt[seat];
+            for (int d = 0; d < dc; ++d) {
+                uint16_t dd = st.discards[seat][d];
+                uint8_t dt = (uint8_t)(dd & 63u);
+                s_vis[dt]++;
+                if ((dd >> 6) & 1u) {
+                    int rs = red_suit_of_tile(dt);
+                    if (rs >= 0) s_aka_vis[rs] = 1;
+                }
+            }
+        }
+        for (int t = 0; t < 34; ++t) if (s_vis[t] > 4) s_vis[t] = 4;
+
+        // Current rankings (0=1st..3=4th, tie-break by lower absolute seat)
+        for (int i = 0; i < 4; ++i) {
+            int r = 0;
+            for (int j = 0; j < 4; ++j) {
+                if (st.scores[j] > st.scores[i] || (st.scores[j] == st.scores[i] && j < i)) r++;
+            }
+            s_ranks[i] = (uint8_t)r;
+        }
+
+        // Event sliding window
+        int total_ev = (int)st.event_cnt;
+        int ev_start = (total_ev > IMM_MAX_E) ? (total_ev - IMM_MAX_E) : 0;
+        int ev_len = total_ev - ev_start;
+        s_ev_start = ev_start;
+        s_ev_len = ev_len;
+        atomicMax(batch_max_e, ev_len);
+
+        // Scan full event stream for opponent safety & riichi/last-discard positions
+        int opp_riichi_abs[3] = {-1, -1, -1};
+        int opp_last_disc_abs[3] = {-1, -1, -1};
+        for (int e = 0; e < total_ev; ++e) {
+            uint32_t ev = st.events[e];
+            uint8_t kind = (uint8_t)(ev & 3u);
+            uint8_t seat = (uint8_t)((ev >> 2) & 3u);
+            uint8_t tile = (uint8_t)((ev >> 4) & 63u);
+            if (kind == 0) {
+                int rel = (seat - p + 4) & 3;
+                s_disc_cnt[rel]++;
+                int wpos = (e >= ev_start) ? (e - ev_start + 1) : 1;
+                s_last_disc_ev[rel] = (uint8_t)wpos;
+                if ((ev >> 12) & 1u) {
+                    s_riichi_ev[rel] = (uint8_t)wpos;
+                    if (rel > 0) opp_riichi_abs[rel - 1] = e;
+                }
+                if (rel > 0) {
+                    int opp = rel - 1;
+                    opp_last_disc_abs[opp] = e;
+                    s_safety[opp][tile] = 1;  // GENBUTSU
+                }
+            }
+        }
+        // Passed-after-riichi (2) and passed-this-cycle (3)
+        for (int opp = 0; opp < 3; ++opp) {
+            int r_e = opp_riichi_abs[opp];
+            int l_e = opp_last_disc_abs[opp];
+            if (r_e >= 0) {
+                for (int e = r_e; e < total_ev; ++e) {
+                    uint32_t ev = st.events[e];
+                    if ((ev & 3u) == 0) {
+                        uint8_t tile = (uint8_t)((ev >> 4) & 63u);
+                        if (s_safety[opp][tile] == 0) s_safety[opp][tile] = 2;
+                    }
+                }
+            }
+            if (l_e >= 0) {
+                for (int e = l_e + 1; e < total_ev; ++e) {
+                    uint32_t ev = st.events[e];
+                    if ((ev & 3u) == 0) {
+                        uint8_t tile = (uint8_t)((ev >> 4) & 63u);
+                        if (s_safety[opp][tile] == 0) s_safety[opp][tile] = 3;
+                    }
+                }
+            }
+        }
+
+        // Legal riichi discard tiles (only when action 37 is legal)
+        if (leg[37]) {
+            uint8_t tmp[34];
+            for (int t = 0; t < 34; ++t) tmp[t] = st.hands[p][t];
+            int len_div3 = 4 - (int)st.meld_cnt[p];
+            for (int t = 0; t < 34; ++t) {
+                if (tmp[t] == 0) continue;
+                tmp[t]--;
+                if (calc_shanten_all(tbl, tmp, len_div3) == 0) s_riichi_leg[t] = 1;
+                tmp[t]++;
+            }
+        }
+
+        // Last active tile for anchoring response/agari heads
+        int lt = 0;
+        if (st.phase == PHASE_RESPONSE) {
+            lt = (st.last_discard_tile < 34) ? (int)st.last_discard_tile : 0;
+        } else {
+            lt = (st.last_draw_tile < 34) ? (int)st.last_draw_tile : 0;
+        }
+        last_tile[b] = (int64_t)lt;
+    }
+    __syncwarp();
+
+    int ev_start = s_ev_start;
+    int ev_len   = s_ev_len;
+    int total_ev = ev_start + ev_len;
+    int live_left = 136 - (int)st.kan_cnt - (int)st.live_idx;
+    if (live_left < 0) live_left = 0;
+
+    // ---------------------------------------------------------------------
+    // 1. Round token (index 0) - lane 0
+    // ---------------------------------------------------------------------
+    if (lane == 0) {
+        uint8_t* rc = round_cat + (size_t)b * 21;
+        uint8_t dkind = 1;  // 1=TURN, 2=RIICHI_DISCARD, 3=POST_CALL, 4=RESPONSE, 5=CHANKAN
+        if (st.phase == PHASE_RIICHI_DISCARD) dkind = 2;
+        else if (st.phase == PHASE_POST_CALL_DISCARD) dkind = 3;
+        else if (st.phase == PHASE_RESPONSE) dkind = (st.is_chankan ? 5 : 4);
+
+        uint8_t rwind = (uint8_t)((st.kyoku >> 2) + 1);  // 1=E, 2=S, 3=W
+        int draws_bkt = (live_left + 3) / 4;
+        if (draws_bkt > 18) draws_bkt = 18;
+        int honba_c = st.honba < 16 ? (int)st.honba : 16;
+        int kyo_c   = st.kyotaku < 16 ? (int)st.kyotaku : 16;
+
+        uint8_t furiten_disc = ((st.wait_mask[p] & st.river_mask[p]) != 0ULL) ? 1 : 0;
+        uint8_t last_ev_t = 1;  // 1=DRAW, 2=DISCARD, 3=KAN
+        int last_ev_seat = 0;
+        int last_ev_tile = 0;
+        uint8_t last_ev_aka = 0;
+        if (st.phase == PHASE_RESPONSE) {
+            last_ev_t = st.is_chankan ? 3 : 2;
+            last_ev_seat = ((st.turn_actor - p + 4) & 3) + 1;
+            last_ev_tile = (st.last_discard_tile < 34) ? ((int)st.last_discard_tile + 1) : 0;
+            last_ev_aka = st.last_discard_aka;
+        } else {
+            last_ev_t = 1;
+            last_ev_seat = 1;
+            last_ev_tile = (st.last_draw_tile < 34) ? ((int)st.last_draw_tile + 1) : 0;
+            last_ev_aka = st.last_draw_aka;
+        }
+
+        rc[0]  = dkind;
+        rc[1]  = rwind;
+        rc[2]  = (uint8_t)(st.kyoku + 1);
+        rc[3]  = (uint8_t)honba_c;
+        rc[4]  = (uint8_t)kyo_c;
+        rc[5]  = (uint8_t)draws_bkt;
+        rc[6]  = st.kan_cnt;
+        rc[7]  = (live_left == 0) ? 1 : 0;
+        rc[8]  = st.first_turn_open[p];
+        rc[9]  = st.any_call_made;
+        rc[10] = (st.kyoku >= 4) ? 1 : 0;
+        rc[11] = furiten_disc;
+        rc[12] = st.furiten_temp[p];
+        rc[13] = st.furiten_riichi[p];
+        rc[14] = last_ev_t;
+        rc[15] = (uint8_t)last_ev_seat;
+        rc[16] = (uint8_t)last_ev_tile;
+        rc[17] = last_ev_aka;
+        rc[18] = st.is_rinshan;
+        rc[19] = st.is_chankan;
+        rc[20] = (st.deferred_dora > 0) ? 1 : 0;
+
+        float* rs = round_sca + (size_t)b * 2;
+        rs[0] = (float)live_left / 70.0f;
+        rs[1] = (float)st.kyotaku / 5.0f;
+
+        // Mask & rel_attr for token 0
+        token_mask[(size_t)b * IMM_MAX_S + 0] = 1;
+        uint8_t* ra = rel_attr + ((size_t)b * IMM_MAX_S + 0) * 9;
+        #pragma unroll
+        for (int j = 0; j < 9; ++j) ra[j] = 0;
+        ra[2] = (uint8_t)(ev_len > 255 ? 255 : ev_len);  // `now`
+    }
+
+    // ---------------------------------------------------------------------
+    // 2. Seat tokens (indices 1..4) - lanes 0..3
+    // ---------------------------------------------------------------------
+    if (lane < 4) {
+        int rel = lane;
+        int abs_s = (p + rel) & 3;
+        int seat_wind = ((abs_s - (int)st.dealer + 4) & 3);  // 0=E..3=N
+
+        // Analyze open melds for this seat
+        int kans = 0, open_dora = 0, open_yaku_han = 0;
+        int suit_mask = 0, has_term_honor = 0, has_seq = 0, has_trip = 0;
+        int rwind_tile = 27 + (st.kyoku >> 2);
+        int swind_tile = 27 + seat_wind;
+        int mc = (int)st.meld_cnt[abs_s];
+        for (int m = 0; m < mc; ++m) {
+            uint32_t mm = st.melds[abs_s][m];
+            uint8_t mt = meld_type(mm);
+            uint8_t bt = meld_base(mm);
+            uint8_t ak = meld_aka_mask(mm);
+            int ak_cnt = ((ak & 1) + ((ak >> 1) & 1) + ((ak >> 2) & 1));
+            open_dora += ak_cnt;
+            if (mt == MELD_DAIMINKAN || mt == MELD_KAKAN || mt == MELD_ANKAN) kans++;
+            if (mt == MELD_CHI) {
+                has_seq = 1;
+                suit_mask |= (1 << (bt / 9));
+                int bn = bt % 9;
+                if (bn == 0 || bn == 6) has_term_honor = 1;
+                open_dora += s_dora[bt] + s_dora[bt + 1] + s_dora[bt + 2];
+            } else {
+                has_trip = 1;
+                int mult = (mt == MELD_PON) ? 3 : 4;
+                open_dora += s_dora[bt] * mult;
+                if (bt < 27) {
+                    suit_mask |= (1 << (bt / 9));
+                    int bn = bt % 9;
+                    if (bn == 0 || bn == 8) has_term_honor = 1;
+                } else {
+                    suit_mask |= (1 << 3);
+                    has_term_honor = 1;
+                    if (bt >= 31) open_yaku_han++;
+                    if (bt == rwind_tile) open_yaku_han++;
+                    if (bt == swind_tile) open_yaku_han++;
+                }
+            }
+        }
+        uint8_t open_suit = 0;
+        if (mc > 0) {
+            int num_suits = (suit_mask & 1) + ((suit_mask >> 1) & 1) + ((suit_mask >> 2) & 1);
+            if (num_suits == 0) open_suit = 4;       // HONORS ONLY
+            else if (num_suits == 1) open_suit = 1;  // HONITSU / CHINITSU
+            else if (num_suits == 2) open_suit = 2;
+            else open_suit = 3;
+        }
+        uint8_t open_tanyao = (mc > 0 && !has_term_honor) ? 1 : 0;
+        uint8_t open_trip   = (mc > 0 && has_trip && !has_seq) ? 1 : 0;
+
+        uint8_t* sc = seat_cat + ((size_t)b * 4 + rel) * 16;
+        sc[0]  = (uint8_t)(rel + 1);
+        sc[1]  = (uint8_t)(seat_wind + 1);
+        sc[2]  = (uint8_t)(s_ranks[abs_s] + 1);
+        sc[3]  = (uint8_t)(st.riichi[abs_s] + 1);  // 1=none, 2=riichi, 3=daburi
+        sc[4]  = st.ippatsu[abs_s];
+        sc[5]  = (st.open_meld_cnt[abs_s] == 0) ? 1 : 0;
+        sc[6]  = st.first_turn_open[abs_s];
+        sc[7]  = st.meld_cnt[abs_s];
+        sc[8]  = (uint8_t)kans;
+        sc[9]  = (uint8_t)(st.discard_cnt[abs_s] < 24 ? st.discard_cnt[abs_s] : 24);
+        sc[10] = (uint8_t)(open_yaku_han < 5 ? open_yaku_han : 5);
+        sc[11] = open_suit;
+        sc[12] = open_tanyao;
+        sc[13] = open_trip;
+        sc[14] = (uint8_t)(open_dora < 23 ? open_dora : 23);
+        sc[15] = st.nagashi_ok[abs_s];
+
+        float* ss = seat_sca + ((size_t)b * 4 + rel) * 4;
+        ss[0] = ((float)st.scores[abs_s] - 25000.0f) * 1e-4f;
+        ss[1] = ((float)(st.scores[abs_s] - st.scores[p])) * 1e-4f;
+        ss[2] = (abs_s == (int)st.dealer) ? 1.0f : 0.0f;
+        ss[3] = (float)s_ranks[abs_s] / 3.0f;
+
+        int tok_idx = 1 + rel;
+        token_mask[(size_t)b * IMM_MAX_S + tok_idx] = 1;
+        uint8_t* ra = rel_attr + ((size_t)b * IMM_MAX_S + tok_idx) * 9;
+        #pragma unroll
+        for (int j = 0; j < 9; ++j) ra[j] = 0;
+        ra[1] = (uint8_t)(rel + 1);
+        ra[3] = s_riichi_ev[rel];
+        ra[4] = s_last_disc_ev[rel];
+    }
+
+    // ---------------------------------------------------------------------
+    // 3. Tile tokens (indices 5..38) - warp-parallel across 34 tiles
+    // ---------------------------------------------------------------------
+    int rwind_t = 27 + (st.kyoku >> 2);
+    for (int t = lane; t < 34; t += 32) {
+        uint8_t* tc = tile_cat + ((size_t)b * 34 + t) * 21;
+        int rs = red_suit_of_tile((uint8_t)t);
+        uint8_t h_aka = (rs >= 0 && ((st.hand_aka[p] >> rs) & 1)) ? 1 : 0;
+        uint8_t u_aka = (rs >= 0 && s_aka_vis[rs] == 0) ? 1 : 0;
+        uint8_t is_dr = (st.phase != PHASE_RESPONSE && st.last_draw_tile == t) ? 1 : 0;
+        uint8_t vis   = s_vis[t];
+        uint8_t unvis = (uint8_t)(4 - vis);
+        uint8_t own_r = ((st.river_mask[p] >> t) & 1ULL) ? 1 : 0;
+
+        tc[0]  = (uint8_t)(t + 1);
+        tc[1]  = st.hands[p][t];
+        tc[2]  = h_aka;
+        tc[3]  = is_dr;
+        tc[4]  = vis;
+        tc[5]  = unvis;
+        tc[6]  = (uint8_t)(s_dora[t] < 4 ? s_dora[t] : 4);
+        tc[7]  = u_aka;
+        tc[8]  = own_r;
+        tc[9]  = s_safety[0][t];
+        tc[10] = s_safety[1][t];
+        tc[11] = s_safety[2][t];
+        #pragma unroll
+        for (int rel = 0; rel < 4; ++rel) {
+            int abs_s = (p + rel) & 3;
+            int sw_t = 27 + ((abs_s - (int)st.dealer + 4) & 3);
+            uint8_t yh = 0;
+            if (t >= 31) yh = 1;
+            else if (t >= 27) yh = (uint8_t)((t == rwind_t) + (t == sw_t));
+            tc[12 + rel] = yh;
+        }
+        tc[16] = ((st.wait_mask[p] >> t) & 1ULL) ? 1 : 0;
+        tc[17] = leg[t];
+        tc[18] = (rs >= 0) ? leg[34 + rs] : 0;
+        tc[19] = s_riichi_leg[t];
+        tc[20] = leg[47 + t];
+
+        int tok_idx = 5 + t;
+        token_mask[(size_t)b * IMM_MAX_S + tok_idx] = 1;
+        uint8_t* ra = rel_attr + ((size_t)b * IMM_MAX_S + tok_idx) * 9;
+        ra[0] = (uint8_t)(t + 1);
+        ra[1] = 0;
+        ra[2] = 0;
+        ra[3] = 0;
+        ra[4] = 0;
+        ra[5] = 0;
+        ra[6] = s_safety[0][t];
+        ra[7] = s_safety[1][t];
+        ra[8] = s_safety[2][t];
+    }
+
+    // ---------------------------------------------------------------------
+    // 4. Event tokens (indices 39..39+IMM_MAX_E-1) - warp-parallel
+    // ---------------------------------------------------------------------
+    for (int i = lane; i < IMM_MAX_E; i += 32) {
+        int tok_idx = IMM_FIXED + i;
+        uint8_t* ec = event_cat + ((size_t)b * IMM_MAX_E + i) * 12;
+        float*   es = event_sca + ((size_t)b * IMM_MAX_E + i);
+        uint8_t* ra = rel_attr + ((size_t)b * IMM_MAX_S + tok_idx) * 9;
+
+        if (i >= ev_len) {
+            token_mask[(size_t)b * IMM_MAX_S + tok_idx] = 0;
+            #pragma unroll
+            for (int j = 0; j < 12; ++j) ec[j] = 0;
+            es[0] = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 9; ++j) ra[j] = 0;
+            continue;
+        }
+
+        int e_abs = ev_start + i;
+        uint32_t ev = st.events[e_abs];
+        uint8_t kind = (uint8_t)(ev & 3u);
+        uint8_t seat = (uint8_t)((ev >> 2) & 3u);
+        uint8_t tile = (uint8_t)((ev >> 4) & 63u);
+        uint8_t aka  = (uint8_t)((ev >> 10) & 1u);
+        uint8_t b11  = (uint8_t)((ev >> 11) & 1u);
+        uint8_t b12  = (uint8_t)((ev >> 12) & 1u);
+        uint8_t f13  = (uint8_t)((ev >> 13) & 7u);
+        uint8_t ctile = (uint8_t)((ev >> 16) & 63u);
+        uint8_t frel  = (uint8_t)((ev >> 22) & 3u);
+        uint8_t link  = (uint8_t)((ev >> 24) & 255u);
+
+        int rel_author = (kind == 2) ? 0 : (((seat - p + 4) & 3) + 1);
+        uint8_t ekind = 1;  // 1=DISCARD, 2..6=CHI/PON/DAIMINKAN/KAKAN/ANKAN, 7=DORA_IND
+        uint8_t called_by = 0;
+        uint8_t called_tile_id = 0;
+        uint8_t src_seat = 0;
+        uint8_t tsumogiri = 0;
+        uint8_t riichi_decl = 0;
+        uint8_t aka_src = 0;
+
+        if (kind == 0) {
+            ekind = 1;
+            tsumogiri = b11;
+            riichi_decl = b12;
+            if (f13 > 0) called_by = (uint8_t)((((f13 - 1) - p + 4) & 3) + 1);
+        } else if (kind == 1) {
+            ekind = (uint8_t)(1 + f13);  // 2..6
+            called_tile_id = (ctile < 34) ? (uint8_t)(ctile + 1) : 0;
+            int src_abs = (seat + frel) & 3;
+            src_seat = (uint8_t)(((src_abs - p + 4) & 3) + 1);
+            aka_src = aka ? (b11 ? 2 : 3) : 1;
+        } else {
+            ekind = 7;
+        }
+
+        int wpos = i + 1;
+        int link_wpos = 0;
+        if (link != 255 && (int)link >= ev_start && (int)link < total_ev) {
+            link_wpos = (int)link - ev_start + 1;
+        }
+        uint8_t auth_rpos = (rel_author > 0) ? s_riichi_ev[rel_author - 1] : 0;
+        uint8_t auth_in_riichi = (auth_rpos > 0 && wpos >= (int)auth_rpos) ? 1 : 0;
+
+        ec[0]  = ekind;
+        ec[1]  = (uint8_t)rel_author;
+        ec[2]  = (tile < 34) ? (uint8_t)(tile + 1) : 0;
+        ec[3]  = aka;
+        ec[4]  = tsumogiri;
+        ec[5]  = riichi_decl;
+        ec[6]  = called_by;
+        ec[7]  = called_tile_id;
+        ec[8]  = src_seat;
+        ec[9]  = aka_src;
+        ec[10] = (uint8_t)(wpos < 86 ? wpos : 86);
+        ec[11] = auth_in_riichi;
+
+        es[0] = (float)(ev_len - 1 - i) / (float)IMM_MAX_E;
+
+        token_mask[(size_t)b * IMM_MAX_S + tok_idx] = 1;
+        ra[0] = (tile < 34) ? (uint8_t)(tile + 1) : 0;
+        ra[1] = (uint8_t)rel_author;
+        ra[2] = (uint8_t)wpos;
+        ra[3] = auth_rpos;
+        ra[4] = (rel_author > 0) ? s_last_disc_ev[rel_author - 1] : 0;
+        ra[5] = (uint8_t)link_wpos;
+        ra[6] = 0; ra[7] = 0; ra[8] = 0;
+    }
+
+    // ---------------------------------------------------------------------
+    // 5. Oracle CTDE Hidden Features & Aux Targets (zero future-wall leakage!)
+    // ---------------------------------------------------------------------
+    if (!extract_oracle) return;
+
+    // 5a. Oracle seat features [M, 3, 6] + aux_tenpai [M, 3] (lanes 0..2)
+    if (lane < 3) {
+        int opp = lane;
+        int abs_o = (p + 1 + opp) & 3;
+        uint64_t wm = st.wait_mask[abs_o];
+        int is_tp = (wm != 0ULL) ? 1 : 0;
+        int wcnt = __popcll(wm);
+
+        // Hidden dora in opponent concealed hand
+        int hid_dora = ((st.hand_aka[abs_o] & 1) + ((st.hand_aka[abs_o] >> 1) & 1) + ((st.hand_aka[abs_o] >> 2) & 1));
+        for (int t = 0; t < 34; ++t) hid_dora += (int)st.hands[abs_o][t] * (int)s_dora[t];
+
+        int fur = (st.furiten_temp[abs_o] || st.furiten_riichi[abs_o] || ((wm & st.river_mask[abs_o]) != 0ULL)) ? 1 : 0;
+        int menzen = (st.open_meld_cnt[abs_o] == 0) ? 1 : 0;
+        int sh = calc_shanten_all(tbl, st.hands[abs_o], 4 - (int)st.meld_cnt[abs_o]);
+        if (sh < 0) sh = 0;
+        if (sh > 6) sh = 6;
+
+        float* os = oracle_seat + ((size_t)b * 3 + opp) * 6;
+        os[0] = (float)is_tp;
+        os[1] = (float)wcnt / 9.0f;
+        os[2] = (float)(hid_dora < 12 ? hid_dora : 12) / 6.0f;
+        os[3] = (float)fur;
+        os[4] = (float)menzen;
+        os[5] = (float)sh / 6.0f;
+
+        aux_tenpai[(size_t)b * 3 + opp] = (float)is_tp;
+    }
+
+    // 5b. Oracle tile features [M, 34, 12] + aux_wait [M, 3, 34] + aux_danger [M, 3, 34]
+    for (int t = lane; t < 34; t += 32) {
+        float* ot = oracle_tile + ((size_t)b * 34 + t) * 12;
+        int rs = red_suit_of_tile((uint8_t)t);
+
+        for (int opp = 0; opp < 3; ++opp) {
+            int abs_o = (p + 1 + opp) & 3;
+            uint8_t hcnt = st.hands[abs_o][t];
+            uint8_t haka = (rs >= 0 && ((st.hand_aka[abs_o] >> rs) & 1)) ? 1 : 0;
+            uint64_t wm = st.wait_mask[abs_o];
+            int is_w = ((wm >> t) & 1ULL) ? 1 : 0;
+
+            // Count of tile t in opponent's melds
+            int mcnt_t = 0;
+            int mc = (int)st.meld_cnt[abs_o];
+            for (int m = 0; m < mc; ++m) {
+                uint32_t mm = st.melds[abs_o][m];
+                uint8_t mt = meld_type(mm);
+                uint8_t bt = meld_base(mm);
+                if (mt == MELD_CHI) {
+                    if (t >= bt && t <= bt + 2) mcnt_t++;
+                } else if (bt == t) {
+                    mcnt_t += (mt == MELD_PON) ? 3 : 4;
+                }
+            }
+
+            ot[opp * 4 + 0] = (float)hcnt * 0.25f;
+            ot[opp * 4 + 1] = (float)haka;
+            ot[opp * 4 + 2] = (float)is_w;
+            ot[opp * 4 + 3] = (float)mcnt_t * 0.25f;
+
+            aux_wait[(size_t)b * 3 * 34 + opp * 34 + t] = (float)is_w;
+
+            // Exact deal-in danger points (visible dora + aka, no ura-dora leakage)
+            float danger_pts = 0.0f;
+            if (is_w) {
+                bool fur = st.furiten_temp[abs_o] || st.furiten_riichi[abs_o] || ((wm & st.river_mask[abs_o]) != 0ULL);
+                if (!fur) {
+                    AgariInput ain;
+                    #pragma unroll
+                    for (int k = 0; k < 34; ++k) ain.tiles[k] = st.hands[abs_o][k];
+                    ain.tiles[t]++;
+                    ain.n_chi = 0; ain.n_pon = 0; ain.n_minkan = 0; ain.n_ankan = 0;
+                    for (int m = 0; m < mc; ++m) {
+                        uint32_t mm = st.melds[abs_o][m];
+                        uint8_t mt = meld_type(mm);
+                        uint8_t bt = meld_base(mm);
+                        if (mt == MELD_CHI) ain.chis[ain.n_chi++] = bt;
+                        else if (mt == MELD_PON) ain.pons[ain.n_pon++] = bt;
+                        else if (mt == MELD_ANKAN) ain.ankans[ain.n_ankan++] = bt;
+                        else ain.minkans[ain.n_minkan++] = bt;
+                    }
+                    ain.bakaze = bakaze_of(st);
+                    ain.jikaze = jikaze_of(st, abs_o);
+                    ain.winning_tile = (uint8_t)t;
+                    ain.is_ron = 1;
+                    ain.is_oya = (abs_o == (int)st.dealer) ? 1 : 0;
+                    uint8_t add_han = 0;
+                    if (st.riichi[abs_o] == 1) add_han += 1;
+                    else if (st.riichi[abs_o] == 2) add_han += 2;
+                    if (st.ippatsu[abs_o]) add_han += 1;
+                    if (live_left == 0) add_han += 1;
+                    ain.additional_han = add_han;
+                    ain.extra_yakuman = 0;
+                    ain.dora_count = (uint8_t)(count_player_doras(st, abs_o, false, 0) + s_dora[t]);
+                    AgariResult ar = calc_agari(ain);
+                    if (ar.valid) {
+                        danger_pts = (float)(ar.ron_pay + (int32_t)st.honba * 300) * 1e-4f;
+                    }
+                }
+            }
+            aux_danger[(size_t)b * 3 * 34 + opp * 34 + t] = danger_pts;
+        }
+    }
+}
