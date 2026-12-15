@@ -98,6 +98,13 @@ def build_rel_bias(
     return _RelBiasFn.apply(rel_tbl, rel_attr, mask, tile_rel, out_dtype)
 
 
+try:
+    from torch.nn.attention import SDPBackend, sdpa_kernel as _sdpa_kernel
+    _USE_NEW_SDPA_CTX = True
+except ImportError:
+    _USE_NEW_SDPA_CTX = False
+
+
 def rel_sdpa(
     q: torch.Tensor,          # [B, H, S, D]
     k: torch.Tensor,          # [B, H, S, D]
@@ -109,4 +116,7 @@ def rel_sdpa(
 ) -> torch.Tensor:
     """Relation-biased multi-head SDPA returning [B, H, S, D]."""
     bias = build_rel_bias(rel_tbl, rel_attr, mask, tile_rel, q.dtype)
+    if _USE_NEW_SDPA_CTX:
+        with _sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
     return F.scaled_dot_product_attention(q, k, v, attn_mask=bias)

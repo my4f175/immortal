@@ -172,7 +172,9 @@ class CudaModule:
             cubin = cubin_path.read_bytes()
         else:
             cubin = self._ext.compile_cu(source, name, opts, hdr_names, hdr_srcs, True)
-            cubin_path.write_bytes(cubin)
+            tmp_cubin = cubin_path.with_suffix(f".{os.getpid()}.tmp")
+            tmp_cubin.write_bytes(cubin)
+            os.replace(tmp_cubin, cubin_path)
 
         self._handle = self._ext.load_module(cubin)
         self._kernels: Dict[str, CudaKernel] = {}
