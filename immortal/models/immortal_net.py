@@ -6,7 +6,8 @@ Architecture highlights:
 - Pre-RMSNorm + SwiGLU Transformer backbone (~3.5M params for 4L d=256 h=8)
 - Structured 85-action native Tile-Action head (no Kx CandidateReread blowup)
 - Multi-task Opponent Modeling head (Tenpai + Wait + Danger Points) with zero-init residual injection
-- CTDE Oracle Critic with zero-init hidden-hand projections (strictly NO future live-wall leakage),
+- CTDE Full-Information Oracle Critic with zero-init hidden-hand + live-wall + ura-dora projections
+  (strictly unbiased baseline under Tower Property; zero Actor leakage),
   HL-Gauss distributional state value V(x), and pi-centered 4-player Dueling Q(x, a) for VRPO
 """
 from __future__ import annotations
@@ -29,7 +30,9 @@ from immortal.models.prism.schema import build_tile_relation_table
 CSRC_DIR = pathlib.Path(__file__).resolve().parents[1] / "cuda/csrc"
 IMM_MAX_E = 65
 IMM_FIXED = 39
-IMM_MAX_S = IMM_FIXED + IMM_MAX_E  # 104 (multiple of 8)
+IMM_MAX_S = IMM_FIXED + IMM_MAX_E  # 104
+IMM_ORACLE_TILE_DIM = 24
+IMM_ORACLE_SEAT_DIM = 10
 
 # Exact vocabularies matching immortal_tokenize.cu (vocab==2 columns treated as 0/1 float flags)
 ROUND_VOCABS: Tuple[int, ...] = (
@@ -86,8 +89,8 @@ class ImmortalBatch:
     legal_mask: torch.Tensor      # [B, 85] uint8
     round_meta: torch.Tensor      # [B, 4] int32 (kyoku, honba, kyotaku, round_seq)
     # Optional CTDE Oracle & Aux targets (None when extract_oracle=False)
-    oracle_tile: Optional[torch.Tensor] = None  # [B, 34, 12] float32
-    oracle_seat: Optional[torch.Tensor] = None  # [B, 3, 6] float32
+    oracle_tile: Optional[torch.Tensor] = None  # [B, 34, 24] float32
+    oracle_seat: Optional[torch.Tensor] = None  # [B, 4, 10] float32
     aux_tenpai: Optional[torch.Tensor] = None   # [B, 3] float32
     aux_wait: Optional[torch.Tensor] = None     # [B, 3, 34] float32
     aux_danger: Optional[torch.Tensor] = None   # [B, 3, 34] float32
@@ -117,8 +120,8 @@ class ImmortalTokenizer:
         self.round_meta = torch.empty((B, 4), dtype=torch.int32, device=self.device)
         self.batch_max_e = torch.empty((1,), dtype=torch.int32, device=self.device)
 
-        self.oracle_tile = torch.empty((B, 34, 12), dtype=torch.float32, device=self.device)
-        self.oracle_seat = torch.empty((B, 3, 6), dtype=torch.float32, device=self.device)
+        self.oracle_tile = torch.empty((B, 34, IMM_ORACLE_TILE_DIM), dtype=torch.float32, device=self.device)
+        self.oracle_seat = torch.empty((B, 4, IMM_ORACLE_SEAT_DIM), dtype=torch.float32, device=self.device)
         self.aux_tenpai = torch.empty((B, 3), dtype=torch.float32, device=self.device)
         self.aux_wait = torch.empty((B, 3, 34), dtype=torch.float32, device=self.device)
         self.aux_danger = torch.empty((B, 3, 34), dtype=torch.float32, device=self.device)
@@ -341,12 +344,12 @@ class ImmortalBackbone(nn.Module):
         if use_oracle:
             # Zero-initialized residual projections so Oracle Critic can warm-init from Actor
             self.oracle_tile_proj = nn.Sequential(
-                nn.Linear(12, d_model),
+                nn.Linear(IMM_ORACLE_TILE_DIM, d_model),
                 nn.SiLU(),
                 nn.Linear(d_model, d_model),
             )
             self.oracle_seat_proj = nn.Sequential(
-                nn.Linear(6, d_model),
+                nn.Linear(IMM_ORACLE_SEAT_DIM, d_model),
                 nn.SiLU(),
                 nn.Linear(d_model, d_model),
             )
@@ -373,11 +376,10 @@ class ImmortalBackbone(nn.Module):
         if self.use_oracle:
             assert batch.oracle_tile is not None and batch.oracle_seat is not None
             ot = batch.oracle_tile.to(t.dtype)
-            os = batch.oracle_seat.to(s.dtype)
+            os_feat = batch.oracle_seat.to(s.dtype)
             t = t + self.oracle_tile_proj(ot)
-            # Add opponent oracle seat embeddings to relative seats 1..3
-            s_opp = s[:, 1:4, :] + self.oracle_seat_proj(os)
-            s = torch.cat([s[:, 0:1, :], s_opp], dim=1)
+            # Add full-information oracle seat embeddings to ALL 4 relative seats (0=self, 1..3=opps)
+            s = s + self.oracle_seat_proj(os_feat)
 
         x = torch.cat([r, s, t, e], dim=1)  # [B, 39 + E, D]
         for blk in self.blocks:

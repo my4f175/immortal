@@ -66,6 +66,17 @@ def test_tokenizer_and_oracle():
                 assert diff < 1e-6, f"Oracle hand mismatch at step {step}: {diff}"
                 expected_tp = 1.0 if snap["waits"][abs_o] != 0 else 0.0
                 assert abs(batch.aux_tenpai[0, opp].item() - expected_tp) < 1e-6
+            # Verify live-wall counts & ura-dora channels match exact env snapshot
+            assert batch.oracle_tile.shape[-1] == 24
+            assert batch.oracle_seat.shape[1:] == (4, 10)
+            live_slice = snap["wall"][int(snap["live_idx"]): 136 - int(snap["kan_cnt"])]
+            live_sum_tile = int(round((ot0[:, 20] * 4.0).sum().item()))
+            live_sum_draws = int(round((ot0[:, 16:20] * 2.0).sum().item()))
+            assert live_sum_tile == len(live_slice), f"live_cnt mismatch: {live_sum_tile} vs {len(live_slice)}"
+            assert live_sum_draws == len(live_slice), f"all_draw mismatch: {live_sum_draws} vs {len(live_slice)}"
+            # Verify ura-dora count
+            ura_cnt = int(round((ot0[:, 23] * 2.0).sum().item()))
+            assert ura_cnt == int(snap["dora_cnt"]), f"ura_dora mismatch: {ura_cnt} vs {snap['dora_cnt']}" 
         total_tp += int((batch.aux_tenpai > 0.5).sum().item())
         total_danger_pos += int((batch.aux_danger > 0.0).sum().item())
         acts = env.sample_random_legal()

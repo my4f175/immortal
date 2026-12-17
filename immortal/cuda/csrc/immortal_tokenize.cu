@@ -26,10 +26,17 @@
 //     batch_max_e [1]              int32
 //
 //   Oracle CTDE features & Aux supervision targets (when extract_oracle != 0):
-//     Strictly NO future live-wall tiles! Only currently determined hidden hands & waits.
-//     oracle_tile [M, 34, 12]      float32   (3 opps x [hand_cnt/4, aka, is_wait, meld_cnt/4])
-//     oracle_seat [M, 3, 6]        float32   (3 opps x [is_tenpai, wait_cnt/9, hid_dora/6,
-//                                             is_furiten, is_menzen, shanten/6])
+//     Full-information CTDE Critic features (hidden hands + live wall + ura-dora; strictly
+//     unbiased baseline under Tower Property since Actor only sees decentralized o_t).
+//     oracle_tile [M, 34, 24]      float32   (0..11: 3 opps x [hand/4, aka, wait, meld/4];
+//                                             12..15: near-4-turn weighted draws per rel seat 0..3;
+//                                             16..19: all-remaining-wall draws per rel seat 0..3 / 2;
+//                                             20: live_wall_cnt/4, 21: earliest_k_score,
+//                                             22: is_live_aka, 23: ura_dora/2)
+//     oracle_seat [M, 4, 10]       float32   (4 rel seats 0..3 x [is_tenpai, wait_cnt/9, hid_dora/6,
+//                                             is_furiten, is_menzen, shanten/6, ura_held/4,
+//                                             my_wait_in_my_draws/4, my_wait_earliest_score,
+//                                             my_wait_in_opp_draws/4])
 //     aux_tenpai  [M, 3]           float32   (binary opponent tenpai)
 //     aux_wait    [M, 3, 34]       float32   (binary opponent wait mask)
 //     aux_danger  [M, 3, 34]       float32   (exact ron_pay / 10000.0 if deal-in, else 0)
@@ -77,8 +84,8 @@ extern "C" __global__ void immortal_tokenize_warp_kernel(
     int32_t*  __restrict__ round_meta,              // [M, 4]
     int32_t*  __restrict__ batch_max_e,             // [1]
     // Oracle + Aux outputs (ignored if extract_oracle == 0)
-    float*    __restrict__ oracle_tile,             // [M, 34, 12]
-    float*    __restrict__ oracle_seat,             // [M, 3, 6]
+    float*    __restrict__ oracle_tile,             // [M, 34, 24]
+    float*    __restrict__ oracle_seat,             // [M, 4, 10]
     float*    __restrict__ aux_tenpai,              // [M, 3]
     float*    __restrict__ aux_wait,                // [M, 3, 34]
     float*    __restrict__ aux_danger,              // [M, 3, 34]
@@ -587,43 +594,162 @@ extern "C" __global__ void immortal_tokenize_warp_kernel(
     }
 
     // ---------------------------------------------------------------------
-    // 5. Oracle CTDE Hidden Features & Aux Targets (zero future-wall leakage!)
+    // 5. Full-Information CTDE Oracle Features (Hands + Live Wall + Ura-Dora)
+    //    & Strictly Decentralized Aux Supervision Targets (no wall/ura leakage!)
     // ---------------------------------------------------------------------
     if (!extract_oracle) return;
 
-    // 5a. Oracle seat features [M, 3, 6] + aux_tenpai [M, 3] (lanes 0..2)
-    if (lane < 3) {
-        int opp = lane;
-        int abs_o = (p + 1 + opp) & 3;
-        uint64_t wm = st.wait_mask[abs_o];
+    __shared__ uint8_t s_ura[34];
+    __shared__ float   s_near_draw[4][34];
+    __shared__ uint8_t s_all_draw[4][34];
+    __shared__ uint8_t s_live_cnt[34];
+    __shared__ uint8_t s_first_k[34];
+    __shared__ uint8_t s_live_aka[34];
+
+    for (int i = lane; i < 34; i += 32) {
+        s_ura[i] = 0;
+        s_live_cnt[i] = 0;
+        s_first_k[i] = 255;
+        s_live_aka[i] = 0;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            s_near_draw[r][i] = 0.0f;
+            s_all_draw[r][i] = 0;
+        }
+    }
+    __syncwarp();
+
+    int l_idx = (int)st.live_idx;
+    int l_end = 136 - (int)st.kan_cnt;
+    if (l_idx < 0) l_idx = 0;
+    if (l_end > 136) l_end = 136;
+    int next_base = ((int)st.turn_actor + 1 - p + 4) & 3;
+
+    if (lane == 0) {
+        // Active hidden ura-dora indicators (wall[5 + 2*d], d = 0..dora_cnt-1)
+        int dcnt = (int)st.dora_cnt;
+        if (dcnt > 5) dcnt = 5;
+        for (int d = 0; d < dcnt; ++d) {
+            uint8_t ind = st.wall[5 + d * 2] >> 2;
+            if (ind < 34) s_ura[dora_next(ind)]++;
+        }
+        // Exact remaining live wall scan
+        const float cycle_w[4] = {1.0f, 0.75f, 0.50f, 0.30f};
+        for (int k = 0; l_idx + k < l_end; ++k) {
+            uint8_t phys = st.wall[l_idx + k];
+            uint8_t t34 = phys >> 2;
+            if (t34 >= 34) continue;
+            int rel_d = (next_base + k) & 3;
+            s_all_draw[rel_d][t34]++;
+            s_live_cnt[t34]++;
+            if (k < 16) {
+                s_near_draw[rel_d][t34] += cycle_w[k >> 2];
+            }
+            if (s_first_k[t34] == 255) {
+                s_first_k[t34] = (uint8_t)(k < 254 ? k : 254);
+            }
+            if (is_red_phys(phys)) {
+                s_live_aka[t34] = 1;
+            }
+        }
+    }
+    __syncwarp();
+
+    // 5a. Oracle seat features [M, 4, 10] (ALL 4 rel seats) + aux_tenpai [M, 3] (lanes 0..3)
+    if (lane < 4) {
+        int rel = lane;
+        int abs_s = (p + rel) & 3;
+        uint64_t wm = st.wait_mask[abs_s];
         int is_tp = (wm != 0ULL) ? 1 : 0;
         int wcnt = __popcll(wm);
 
-        // Hidden dora in opponent concealed hand
-        int hid_dora = ((st.hand_aka[abs_o] & 1) + ((st.hand_aka[abs_o] >> 1) & 1) + ((st.hand_aka[abs_o] >> 2) & 1));
-        for (int t = 0; t < 34; ++t) hid_dora += (int)st.hands[abs_o][t] * (int)s_dora[t];
+        // Hidden dora (concealed hand) & hidden ura-dora (concealed + melds)
+        int hid_dora = ((st.hand_aka[abs_s] & 1) + ((st.hand_aka[abs_s] >> 1) & 1) + ((st.hand_aka[abs_s] >> 2) & 1));
+        int ura_held = 0;
+        for (int t = 0; t < 34; ++t) {
+            int hc = (int)st.hands[abs_s][t];
+            hid_dora += hc * (int)s_dora[t];
+            ura_held += hc * (int)s_ura[t];
+        }
+        int mc_s = (int)st.meld_cnt[abs_s];
+        for (int m = 0; m < mc_s; ++m) {
+            uint32_t mm = st.melds[abs_s][m];
+            uint8_t mt = meld_type(mm);
+            uint8_t bt = meld_base(mm);
+            if (mt == MELD_CHI) {
+                ura_held += (int)s_ura[bt] + (int)s_ura[bt + 1] + (int)s_ura[bt + 2];
+            } else {
+                int mult = (mt == MELD_PON) ? 3 : 4;
+                ura_held += (int)s_ura[bt] * mult;
+            }
+        }
 
-        int fur = (st.furiten_temp[abs_o] || st.furiten_riichi[abs_o] || ((wm & st.river_mask[abs_o]) != 0ULL)) ? 1 : 0;
-        int menzen = (st.open_meld_cnt[abs_o] == 0) ? 1 : 0;
-        int sh = calc_shanten_all(tbl, st.hands[abs_o], 4 - (int)st.meld_cnt[abs_o]);
+        // Winning-tile counts & earliest tsumo timing in remaining live wall
+        int wait_my = 0;
+        int wait_opp = 0;
+        float wait_earliest = 0.0f;
+        if (wm != 0ULL) {
+            for (int t = 0; t < 34; ++t) {
+                if ((wm >> t) & 1ULL) {
+                    int my_c = (int)s_all_draw[rel][t];
+                    wait_my += my_c;
+                    wait_opp += (int)s_live_cnt[t] - my_c;
+                }
+            }
+            if (wait_my > 0) {
+                int k0 = (rel - next_base + 4) & 3;
+                for (int k = k0; l_idx + k < l_end; k += 4) {
+                    uint8_t t34 = st.wall[l_idx + k] >> 2;
+                    if (t34 < 34 && ((wm >> t34) & 1ULL)) {
+                        float sc = 1.0f - (float)k / 70.0f;
+                        wait_earliest = (sc > 0.0f) ? sc : 0.0f;
+                        break;
+                    }
+                }
+            }
+        }
+
+        int fur = (st.furiten_temp[abs_s] || st.furiten_riichi[abs_s] || ((wm & st.river_mask[abs_s]) != 0ULL)) ? 1 : 0;
+        int menzen = (st.open_meld_cnt[abs_s] == 0) ? 1 : 0;
+        int sh = calc_shanten_all(tbl, st.hands[abs_s], 4 - (int)st.meld_cnt[abs_s]);
         if (sh < 0) sh = 0;
         if (sh > 6) sh = 6;
 
-        float* os = oracle_seat + ((size_t)b * 3 + opp) * 6;
+        float* os = oracle_seat + ((size_t)b * 4 + rel) * 10;
         os[0] = (float)is_tp;
         os[1] = (float)wcnt / 9.0f;
         os[2] = (float)(hid_dora < 12 ? hid_dora : 12) / 6.0f;
         os[3] = (float)fur;
         os[4] = (float)menzen;
         os[5] = (float)sh / 6.0f;
+        os[6] = (float)(ura_held < 8 ? ura_held : 8) / 4.0f;
+        os[7] = (float)(wait_my < 4 ? wait_my : 4) * 0.25f;
+        os[8] = wait_earliest;
+        os[9] = (float)(wait_opp < 4 ? wait_opp : 4) * 0.25f;
 
-        aux_tenpai[(size_t)b * 3 + opp] = (float)is_tp;
+        if (rel >= 1) {
+            aux_tenpai[(size_t)b * 3 + (rel - 1)] = (float)is_tp;
+        }
     }
 
-    // 5b. Oracle tile features [M, 34, 12] + aux_wait [M, 3, 34] + aux_danger [M, 3, 34]
+    // 5b. Oracle tile features [M, 34, 24] + aux_wait [M, 3, 34] + aux_danger [M, 3, 34]
     for (int t = lane; t < 34; t += 32) {
-        float* ot = oracle_tile + ((size_t)b * 34 + t) * 12;
+        float* ot = oracle_tile + ((size_t)b * 34 + t) * 24;
         int rs = red_suit_of_tile((uint8_t)t);
+
+        // Live-wall & ura-dora channels (12..23)
+        ot[12] = s_near_draw[0][t];
+        ot[13] = s_near_draw[1][t];
+        ot[14] = s_near_draw[2][t];
+        ot[15] = s_near_draw[3][t];
+        ot[16] = (float)s_all_draw[0][t] * 0.5f;
+        ot[17] = (float)s_all_draw[1][t] * 0.5f;
+        ot[18] = (float)s_all_draw[2][t] * 0.5f;
+        ot[19] = (float)s_all_draw[3][t] * 0.5f;
+        ot[20] = (float)s_live_cnt[t] * 0.25f;
+        ot[21] = (s_first_k[t] < 255) ? fmaxf(0.0f, 1.0f - (float)s_first_k[t] / 70.0f) : 0.0f;
+        ot[22] = (float)s_live_aka[t];
+        ot[23] = (float)(s_ura[t] < 4 ? s_ura[t] : 4) * 0.5f;
 
         for (int opp = 0; opp < 3; ++opp) {
             int abs_o = (p + 1 + opp) & 3;
