@@ -1038,7 +1038,7 @@ extern "C" __global__ void immortal_v2_tokenize_warp_kernel(
 
 // =========================================================================
 // Fused Cross-Attention Relation Bias Forward & Shared-Mem Reduced Backward
-// Eliminates global atomicAdd contention on cross_rel_tbl [16, H] (~12x faster!)
+// Eliminates global atomicAdd contention on cross_rel_tbl [32, H] (~12x faster!)
 // =========================================================================
 __device__ __forceinline__ uint16_t f32_to_bf16_u16(float x) {
     uint32_t u = __float_as_uint(x);
@@ -1050,17 +1050,17 @@ __device__ __forceinline__ float bf16_u16_to_f32(uint16_t h) {
 }
 
 extern "C" __global__ void build_cross_rel_bf16_kernel(
-    const uint8_t*   __restrict__ rel_ids,    // [B, K, S] uint8 in [0..15]
+    const uint8_t*   __restrict__ rel_ids,    // [B, K, S] uint8 in [0..31]
     const uint8_t*   __restrict__ tok_mask,   // [B, S] uint8 (0=pad)
-    const float*     __restrict__ rel_tbl,    // [16, H] float32
+    const float*     __restrict__ rel_tbl,    // [32, H] float32
     uint16_t*   __restrict__ out_bias,   // [B, H, K, S] bf16
     int B, int K, int S, int H) {
     int b = blockIdx.x;
     int h = blockIdx.y;
     if (b >= B || h >= H) return;
 
-    __shared__ float s_tbl[16];
-    if (threadIdx.x < 16) s_tbl[threadIdx.x] = rel_tbl[threadIdx.x * H + h];
+    __shared__ float s_tbl[32];
+    if (threadIdx.x < 32) s_tbl[threadIdx.x] = rel_tbl[threadIdx.x * H + h];
     __syncthreads();
 
     int KS = K * S;
@@ -1070,7 +1070,7 @@ extern "C" __global__ void build_cross_rel_bf16_kernel(
 
     for (int idx = threadIdx.x; idx < KS; idx += blockDim.x) {
         int s = idx % S;
-        float v = m_row[s] ? s_tbl[r_row[idx] & 15u] : -1e4f;
+        float v = m_row[s] ? s_tbl[r_row[idx] & 31u] : -1e4f;
         dst[idx] = f32_to_bf16_u16(v);
     }
 }
@@ -1085,8 +1085,8 @@ extern "C" __global__ void build_cross_rel_f32_kernel(
     int h = blockIdx.y;
     if (b >= B || h >= H) return;
 
-    __shared__ float s_tbl[16];
-    if (threadIdx.x < 16) s_tbl[threadIdx.x] = rel_tbl[threadIdx.x * H + h];
+    __shared__ float s_tbl[32];
+    if (threadIdx.x < 32) s_tbl[threadIdx.x] = rel_tbl[threadIdx.x * H + h];
     __syncthreads();
 
     int KS = K * S;
@@ -1096,7 +1096,7 @@ extern "C" __global__ void build_cross_rel_f32_kernel(
 
     for (int idx = threadIdx.x; idx < KS; idx += blockDim.x) {
         int s = idx % S;
-        dst[idx] = m_row[s] ? s_tbl[r_row[idx] & 15u] : -1e4f;
+        dst[idx] = m_row[s] ? s_tbl[r_row[idx] & 31u] : -1e4f;
     }
 }
 
@@ -1104,15 +1104,15 @@ extern "C" __global__ void reduce_cross_rel_bf16_kernel(
     const uint16_t* __restrict__ grad_bias, // [B, H, K, S] bf16
     const uint8_t*       __restrict__ rel_ids,   // [B, K, S] uint8
     const uint8_t*       __restrict__ tok_mask,  // [B, S] uint8
-    float*               __restrict__ grad_tbl,  // [16, H] float32 (zero-init)
+    float*               __restrict__ grad_tbl,  // [32, H] float32 (zero-init)
     int B, int K, int S, int H) {
     int b = blockIdx.x;
     int h = blockIdx.y;
     if (b >= B || h >= H) return;
 
-    float local[16];
+    float local[32];
     #pragma unroll
-    for (int i = 0; i < 16; ++i) local[i] = 0.0f;
+    for (int i = 0; i < 32; ++i) local[i] = 0.0f;
 
     int KS = K * S;
     const uint8_t* r_row = rel_ids + (size_t)b * KS;
@@ -1122,19 +1122,19 @@ extern "C" __global__ void reduce_cross_rel_bf16_kernel(
     for (int idx = threadIdx.x; idx < KS; idx += blockDim.x) {
         int s = idx % S;
         if (m_row[s]) {
-            local[r_row[idx] & 15u] += bf16_u16_to_f32(g_row[idx]);
+            local[r_row[idx] & 31u] += bf16_u16_to_f32(g_row[idx]);
         }
     }
 
-    __shared__ float s_acc[16];
-    if (threadIdx.x < 16) s_acc[threadIdx.x] = 0.0f;
+    __shared__ float s_acc[32];
+    if (threadIdx.x < 32) s_acc[threadIdx.x] = 0.0f;
     __syncthreads();
     #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < 32; ++i) {
         if (local[i] != 0.0f) atomicAdd(&s_acc[i], local[i]);
     }
     __syncthreads();
-    if (threadIdx.x < 16 && s_acc[threadIdx.x] != 0.0f) {
+    if (threadIdx.x < 32 && s_acc[threadIdx.x] != 0.0f) {
         atomicAdd(&grad_tbl[threadIdx.x * H + h], s_acc[threadIdx.x]);
     }
 }
@@ -1149,9 +1149,9 @@ extern "C" __global__ void reduce_cross_rel_f32_kernel(
     int h = blockIdx.y;
     if (b >= B || h >= H) return;
 
-    float local[16];
+    float local[32];
     #pragma unroll
-    for (int i = 0; i < 16; ++i) local[i] = 0.0f;
+    for (int i = 0; i < 32; ++i) local[i] = 0.0f;
 
     int KS = K * S;
     const uint8_t* r_row = rel_ids + (size_t)b * KS;
@@ -1161,19 +1161,19 @@ extern "C" __global__ void reduce_cross_rel_f32_kernel(
     for (int idx = threadIdx.x; idx < KS; idx += blockDim.x) {
         int s = idx % S;
         if (m_row[s]) {
-            local[r_row[idx] & 15u] += g_row[idx];
+            local[r_row[idx] & 31u] += g_row[idx];
         }
     }
 
-    __shared__ float s_acc[16];
-    if (threadIdx.x < 16) s_acc[threadIdx.x] = 0.0f;
+    __shared__ float s_acc[32];
+    if (threadIdx.x < 32) s_acc[threadIdx.x] = 0.0f;
     __syncthreads();
     #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < 32; ++i) {
         if (local[i] != 0.0f) atomicAdd(&s_acc[i], local[i]);
     }
     __syncthreads();
-    if (threadIdx.x < 16 && s_acc[threadIdx.x] != 0.0f) {
+    if (threadIdx.x < 32 && s_acc[threadIdx.x] != 0.0f) {
         atomicAdd(&grad_tbl[threadIdx.x * H + h], s_acc[threadIdx.x]);
     }
 }

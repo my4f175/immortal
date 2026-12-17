@@ -93,15 +93,18 @@ class ImmortalEnv:
             self.round_mode_id, self.num_envs,
         )
 
-    def step(self, actions: torch.Tensor) -> None:
+    def step(self, actions: torch.Tensor, num_active: Optional[int] = None) -> None:
+        n = self.num_envs if num_active is None else int(num_active)
+        if n <= 0:
+            return
         actions = actions.to(device=self.device, dtype=torch.int32).contiguous()
-        grid = (self.num_envs + 255) // 256
+        grid = (n + 255) // 256
         self._k_step(
             grid, 256,
             self.states, actions,
             self._sk, self._hk, self._sv, self._hv,
             self.legal_action_mask, self.current_player, self.done, self.scores, self.ranks,
-            self.num_envs,
+            n,
         )
 
     def sample_random_legal(self, out: Optional[torch.Tensor] = None) -> torch.Tensor:

@@ -62,6 +62,7 @@ IMM_V2_FIXED = IMM_FIXED
 IMM_V2_MAX_S = IMM_MAX_S          # 104
 IMM_V2_MAX_K = 24                 # Compacted legal action slots (multiple of 8)
 IMM_V2_ACT_FEAT_DIM = 14          # Exact decentralized post-action lookahead features
+IMM_V2_CROSS_REL_BUCKETS = 32     # 0=global, 1=no-tile, 2=seat, 3..25=tile_rel(0..22)
 
 IMMORTAL_V2_PRESETS: Dict[str, Dict[str, int]] = {
     "small":  {"d_model": 256, "n_layers": 4, "n_dec_layers": 2, "n_heads": 8, "d_ff": 688},
@@ -119,11 +120,15 @@ class _CrossRelBiasFn(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx,
-        rel_tbl: torch.Tensor,     # [16, H]
-        rel_ids_u8: torch.Tensor,  # [B, K, S] uint8
+        rel_tbl: torch.Tensor,     # [32, H]
+        rel_ids_u8: torch.Tensor,  # [B, K, S] uint8 in [0..31]
         tok_mask: torch.Tensor,    # [B, S] uint8
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
+        if rel_tbl.shape[0] != IMM_V2_CROSS_REL_BUCKETS:
+            raise ValueError(
+                f"Expected cross_rel_tbl rows == {IMM_V2_CROSS_REL_BUCKETS}, got {tuple(rel_tbl.shape)}"
+            )
         k_bf16, k_f32, _, _ = _get_cross_rel_kernels()
         rel_ids_u8 = rel_ids_u8.contiguous()
         tok_mask = tok_mask.contiguous()
@@ -147,12 +152,35 @@ class _CrossRelBiasFn(torch.autograd.Function):
         grad_bias = grad_bias.contiguous()
         B, K, S = rel_ids_u8.shape
         H = ctx.H
-        grad_tbl = torch.zeros((16, H), dtype=torch.float32, device=grad_bias.device)
+        grad_tbl = torch.zeros((IMM_V2_CROSS_REL_BUCKETS, H), dtype=torch.float32, device=grad_bias.device)
         if grad_bias.dtype == torch.bfloat16:
             r_bf16((B, H, 1), (256, 1, 1), grad_bias, rel_ids_u8, tok_mask, grad_tbl, B, K, S, H)
         else:
             r_f32((B, H, 1), (256, 1, 1), grad_bias.float().contiguous(), rel_ids_u8, tok_mask, grad_tbl, B, K, S, H)
         return grad_tbl.to(ctx.rel_tbl_dtype), None, None, None
+
+
+def migrate_v2_optimizer_state(opt_sd: Dict, optimizer: torch.optim.Optimizer) -> Dict:
+    """Losslessly expand legacy 16-bucket cross_rel_tbl AdamW state entries to 32 buckets."""
+    state = opt_sd.get("state")
+    old_groups = opt_sd.get("param_groups")
+    if not isinstance(state, dict) or not isinstance(old_groups, list):
+        return opt_sd
+    for pg_new, pg_old in zip(optimizer.param_groups, old_groups):
+        for p_new, pid_old in zip(pg_new["params"], pg_old["params"]):
+            st = state.get(pid_old)
+            if not isinstance(st, dict) or p_new.ndim != 2 or p_new.shape[0] != IMM_V2_CROSS_REL_BUCKETS:
+                continue
+            H = p_new.shape[1]
+            for k in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                t = st.get(k)
+                if isinstance(t, torch.Tensor) and t.ndim == 2 and t.shape == (16, H):
+                    expanded = torch.zeros((IMM_V2_CROSS_REL_BUCKETS, H), dtype=t.dtype, device=t.device)
+                    expanded[:16] = t
+                    if k != "exp_avg":
+                        expanded[16:] = t[15:16]
+                    st[k] = expanded
+    return opt_sd
 
 
 def build_cross_rel_bias(
@@ -163,15 +191,11 @@ def build_cross_rel_bias(
 ) -> torch.Tensor:
     if rel_tbl.is_cuda and out_dtype in (torch.bfloat16, torch.float32):
         return _CrossRelBiasFn.apply(rel_tbl, rel_ids_u8, tok_mask, out_dtype)
-    # Exact CPU fallback
+    # Exact CPU fallback (matches CUDA kernel: padded tokens = -1e4 with zero grad into rel_tbl)
     B, K, S = rel_ids_u8.shape
     rel_b = rel_tbl[rel_ids_u8.long()].permute(0, 3, 1, 2).to(out_dtype)
-    pad_b = torch.where(
-        tok_mask > 0,
-        torch.zeros((B, S), dtype=out_dtype, device=rel_tbl.device),
-        torch.full((B, S), -1e4, dtype=out_dtype, device=rel_tbl.device),
-    ).view(B, 1, 1, S)
-    return rel_b + pad_b
+    mask_4d = (tok_mask > 0).view(B, 1, 1, S)
+    return torch.where(mask_4d, rel_b, torch.full_like(rel_b, -1e4))
 
 
 def _sdpa_safe(
@@ -258,9 +282,11 @@ class ImmortalV2Tokenizer:
 
     @torch.no_grad()
     def read_round_meta(
-        self, env: ImmortalEnv
+        self, env: ImmortalEnv, num_active: Optional[int] = None
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        B = env.num_envs
+        B = env.num_envs if num_active is None else int(num_active)
+        if B <= 0:
+            return self._meta_k[:0], self._meta_h[:0], self._meta_ky[:0], self._meta_rs[:0]
         grid = (B + 255) // 256
         self._k_meta(
             grid, 256,
@@ -521,7 +547,13 @@ class ImmortalV2Encoder(nn.Module):
 class ActionQueryBlock(nn.Module):
     """One Action Query Decoder layer: Cross-Attn(Q, H) -> Legal Action Self-Attn(Q, Q) -> SwiGLU."""
 
-    def __init__(self, d_model: int = 256, n_heads: int = 8, d_ff: int = 688, n_cross_rel: int = 16):
+    def __init__(
+        self,
+        d_model: int = 256,
+        n_heads: int = 8,
+        d_ff: int = 688,
+        n_cross_rel: int = IMM_V2_CROSS_REL_BUCKETS,
+    ):
         super().__init__()
         assert d_model % n_heads == 0
         self.d_model = d_model
@@ -545,11 +577,38 @@ class ActionQueryBlock(nn.Module):
         self.norm_ffn = RMSNormV2(d_model)
         self.ffn = SwiGLUV2(d_model, d_ff)
 
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        # Lossless migration for legacy 16-bucket checkpoints: [:16]=old, [16:]=old[15]
+        key = prefix + "cross_rel_tbl"
+        old = state_dict.get(key)
+        replaced = False
+        if (
+            old is not None
+            and old.ndim == 2
+            and old.shape[0] == 16
+            and self.cross_rel_tbl.shape[0] == IMM_V2_CROSS_REL_BUCKETS
+            and old.shape[1] == self.cross_rel_tbl.shape[1]
+        ):
+            expanded = torch.empty((IMM_V2_CROSS_REL_BUCKETS, old.shape[1]), dtype=old.dtype, device=old.device)
+            expanded[:16] = old
+            expanded[16:] = old[15:16]
+            state_dict[key] = expanded
+            replaced = True
+        try:
+            super()._load_from_state_dict(
+                state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+            )
+        finally:
+            if replaced:
+                state_dict[key] = old
+
     def forward(
         self,
         q: torch.Tensor,                  # [B, K, D]
         memory: torch.Tensor,             # [B, S, D]
-        cross_rel_ids_u8: torch.Tensor,   # [B, K, S] uint8 in [0, 15]
+        cross_rel_ids_u8: torch.Tensor,   # [B, K, S] uint8 in [0, 31]
         tok_mask: torch.Tensor,           # [B, S] uint8 (0=pad)
         cand_self_bias: torch.Tensor,     # [B, 1, 1, K] (0 for valid, -1e4 for pad)
         cand_mask_f: torch.Tensor,        # [B, K, 1] float/dtype
@@ -624,16 +683,65 @@ class ActionQueryDecoder(nn.Module):
         self.q_init_norm = RMSNormV2(d_model)
 
         self.blocks = nn.ModuleList(
-            [ActionQueryBlock(d_model=d_model, n_heads=n_heads, d_ff=d_ff, n_cross_rel=16) for _ in range(n_dec_layers)]
+            [
+                ActionQueryBlock(
+                    d_model=d_model,
+                    n_heads=n_heads,
+                    d_ff=d_ff,
+                    n_cross_rel=IMM_V2_CROSS_REL_BUCKETS,
+                )
+                for _ in range(n_dec_layers)
+            ]
         )
         self.final_norm = RMSNormV2(d_model)
         self.score_head = nn.Linear(d_model, out_channels)
 
-        # Precompute 35x35 tile-relation lookup table in uint8 (index 34 = "no tile" -> bucket 1)
-        tr34 = build_tile_relation_table().to(torch.uint8)  # [34, 34], values in 0..7
+        # Precompute 35x35 tile-relation lookup table in uint8 (index 34 = "no tile" -> bucket 1).
+        # build_tile_relation_table() returns 23 relation IDs in 0..22 -> buckets 3..25 (< 32).
+        tr34 = build_tile_relation_table().to(torch.uint8)  # [34, 34], values in 0..22
         tr35 = torch.full((35, 35), 1, dtype=torch.uint8)
-        tr35[:34, :34] = (tr34 + 3).clamp(0, 15)            # buckets 3..10 for tile-tile relations
+        tr35[:34, :34] = tr34 + 3                           # buckets 3..25 for tile-tile relations
         self.register_buffer("tile_rel_35", tr35)
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        # Always preserve the rebuilt 35x35 tile_rel_35 table (buckets 3..25) rather than
+        # letting legacy 16-bucket checkpoints overwrite it with the old clamped table.
+        key = prefix + "tile_rel_35"
+        old = state_dict.get(key)
+        replaced = False
+        if old is not None:
+            state_dict[key] = self.tile_rel_35.to(device=old.device, dtype=old.dtype)
+            replaced = True
+        try:
+            super()._load_from_state_dict(
+                state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+            )
+        finally:
+            if replaced:
+                state_dict[key] = old
+
+    def build_cross_rel_ids(
+        self,
+        t0_idx: torch.Tensor,          # [B, K] int64 in [0, 34] (0..33=tile, 34=no tile)
+        event_cat: torch.Tensor,       # [B, E_cat, 12] uint8; col 2 is 1-based (0=no tile, 1..34=tile 0..33)
+        S: int,
+    ) -> torch.Tensor:
+        """Build [B, K, S] uint8 cross-attention relation bucket IDs in [0, 25]."""
+        B, K = t0_idx.shape
+        device = t0_idx.device
+        cross_rel_ids_u8 = torch.empty((B, K, S), dtype=torch.uint8, device=device)
+        cross_rel_ids_u8[:, :, 0] = 0
+        cross_rel_ids_u8[:, :, 1:5] = 2
+        cross_rel_ids_u8[:, :, 5:39] = self.tile_rel_35[t0_idx, :34]
+        if S > 39:
+            E = S - 39
+            ev = event_cat[:, :E, 2].long()
+            # Convert 1-based event tile encoding (0=no tile, 1..34=tile 0..33) to 0-based (0..33, 34=no tile)
+            et = torch.where(ev > 0, ev - 1, torch.full_like(ev, 34)).clamp(0, 34)
+            cross_rel_ids_u8[:, :, 39:S] = self.tile_rel_35[t0_idx.unsqueeze(-1), et.unsqueeze(1)]
+        return cross_rel_ids_u8
 
     def forward(
         self,
@@ -678,16 +786,8 @@ class ActionQueryDecoder(nn.Module):
         cand_mask_f = (batch.cand_mask > 0).to(dtype).unsqueeze(-1)  # [B, K, 1]
         q = self.q_init_norm(q) * cand_mask_f
 
-        # Cross-Attention relation IDs in compact uint8 [B, K, S] & self-attn mask
-        ev_tiles = batch.event_cat[:, :, 2].long() if batch.event_cat.shape[1] > 0 else torch.zeros((B, 0), dtype=torch.long, device=device)
-        cross_rel_ids_u8 = torch.empty((B, K, S), dtype=torch.uint8, device=device)
-        cross_rel_ids_u8[:, :, 0] = 0
-        cross_rel_ids_u8[:, :, 1:5] = 2
-        cross_rel_ids_u8[:, :, 5:39] = self.tile_rel_35[t0_idx, :34]
-        if S > 39:
-            E = S - 39
-            et = ev_tiles[:, :E].clamp(0, 34)
-            cross_rel_ids_u8[:, :, 39:S] = self.tile_rel_35[t0_idx.unsqueeze(-1), et.unsqueeze(1)]
+        # Cross-Attention relation IDs in compact uint8 [B, K, S] (values in 0..25) & self-attn mask
+        cross_rel_ids_u8 = self.build_cross_rel_ids(t0_idx, batch.event_cat, S)
 
         tok_mask_s = batch.token_mask[:, :S]
         cand_self_bias = torch.where(
@@ -700,7 +800,10 @@ class ActionQueryDecoder(nn.Module):
             q = blk(q, memory, cross_rel_ids_u8, tok_mask_s, cand_self_bias, cand_mask_f)
 
         # Shared FP32 scoring head: L_a = W_o RMSNorm(q_a)
-        cand_scores = self.score_head(self.final_norm(q)).float()  # [B, K, C]
+        # Explicitly disable autocast on the final linear so competing actions never tie from BF16 rounding.
+        q_final = self.final_norm(q)
+        with torch.amp.autocast(device_type=q.device.type, enabled=False):
+            cand_scores = self.score_head(q_final.float())  # [B, K, C] FP32
 
         # Scatter compacted [B, K, C] back to native 85-action space
         valid_bool = (batch.cand_mask > 0)
@@ -892,6 +995,15 @@ class ImmortalV2OracleCritic(nn.Module):
         log_probs = F.log_softmax(v_logits.float(), dim=-1)
         return -(target_probs * log_probs).sum(dim=-1).mean()
 
+    def forward_value_only(self, batch: ImmortalV2Batch) -> torch.Tensor:
+        """Compute only 4-player relative state value v_rel [B, 4] (skips adv_head & actor)."""
+        h = self.backbone(batch)
+        g = h[:, 0, :]
+        seats = h[:, 1:5, :]
+        g_exp = g.unsqueeze(1).expand(-1, 4, -1)
+        v_logits = self.value_head(torch.cat([seats, g_exp], dim=-1)).float()
+        return (F.softmax(v_logits, dim=-1) * self.bin_centers).sum(dim=-1)  # [B, 4]
+
     def forward(self, batch: ImmortalV2Batch, pi: torch.Tensor) -> CriticOutput:
         h = self.backbone(batch)
         g = h[:, 0, :]
@@ -954,4 +1066,3 @@ class ImmortalV2Agent:
             probs = F.softmax(out.logits.float() / self.temperature, dim=-1)
             acts = torch.multinomial(probs, num_samples=1).squeeze(-1).to(torch.int32)
         return acts
-
