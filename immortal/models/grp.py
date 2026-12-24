@@ -78,9 +78,12 @@ class GRPNet(nn.Module):
             pt_scale=pt_scale,
             dtype=dtype,
         )
-        # Cast model weights to target dtype while preserving integer permutation buffers
+        # Cast model weights to target dtype while preserving integer permutation buffers.
+        # Never overwrite payoff buffers (rank_pts, perm_pt) derived from caller's rank_pts/pt_scale.
         cast_sd = {}
         for k, v in sd.items():
+            if k in ("rank_pts", "perm_pt"):
+                continue
             if v.is_floating_point():
                 cast_sd[k] = v.to(dtype=dtype)
             else:

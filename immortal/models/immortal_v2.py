@@ -970,8 +970,9 @@ class ImmortalV2OracleCritic(nn.Module):
         self.adv_head = ActionQueryDecoder(
             d_model=d_model, n_dec_layers=n_dec_layers, n_heads=n_heads, d_ff=d_ff, out_channels=4
         )
-        # Tiny init on adv_head output so Q(x,a) starts close to V(x) (vr ~ 1.0) with non-zero step-1 grads
-        nn.init.normal_(self.adv_head.score_head.weight, mean=0.0, std=1e-3)
+        # Small init on adv_head output (std=1e-2) so Q(x,a) starts close to V(x) while preserving
+        # strong gradient flow back into adv_head's ActionQueryDecoder blocks (avoiding 1e-3 saddle trap).
+        nn.init.normal_(self.adv_head.score_head.weight, mean=0.0, std=1e-2)
         nn.init.zeros_(self.adv_head.score_head.bias)
 
         edges = torch.linspace(v_min, v_max, num_bins + 1, dtype=torch.float32)
@@ -980,8 +981,18 @@ class ImmortalV2OracleCritic(nn.Module):
         self.register_buffer("bin_centers", centers)
 
     def init_from_actor(self, actor: ImmortalV2Actor) -> None:
-        """Warm-start Critic encoder from Actor encoder (keeps Oracle projections at zero)."""
+        """Warm-start Critic encoder AND ActionQueryDecoder (except 4-ch score_head) from Actor.
+
+        Keeps Oracle projections at zero and adv_head.score_head at std=1e-2 so Critic immediately
+        inherits rich Mahjong action/lookahead/cross-relation features without random-feature collapse.
+        """
         self.backbone.load_state_dict(actor.backbone.state_dict(), strict=False)
+        a_dec_sd = actor.action_decoder.state_dict()
+        c_adv_sd = self.adv_head.state_dict()
+        for k, v in a_dec_sd.items():
+            if k in c_adv_sd and not k.startswith("score_head.") and c_adv_sd[k].shape == v.shape:
+                c_adv_sd[k] = v.detach().clone()
+        self.adv_head.load_state_dict(c_adv_sd, strict=True)
 
     def hl_gauss_target(self, target_scalar: torch.Tensor) -> torch.Tensor:
         y = target_scalar.float().clamp(self.v_min, self.v_max).unsqueeze(-1)

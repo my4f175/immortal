@@ -120,6 +120,9 @@ def test_presets_and_invariants(device: str = "cpu"):
         n_heads=pr["n_heads"], d_ff=pr["d_ff"], use_oracle=True,
     ).to(device)
     critic.init_from_actor(actor)
+    assert torch.allclose(critic.adv_head.act_emb.weight, actor.action_decoder.act_emb.weight)
+    assert torch.allclose(critic.adv_head.blocks[0].cross_rel_tbl, actor.action_decoder.blocks[0].cross_rel_tbl)
+    assert critic.adv_head.score_head.weight.shape == (4, pr["d_model"])
 
     batch = make_synthetic_v2_batch(B=8, E=25, device=device)
     a_out = actor(batch)
