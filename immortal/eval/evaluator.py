@@ -424,6 +424,8 @@ class ImmortalEvaluator:
         if duplicate_4seat:
             paired_seed_pts = c_pts.reshape(num_seeds, 4).mean(axis=1)
             paired_seed_ranks = (c_ranks + 1).reshape(num_seeds, 4).mean(axis=1)
+        self.last_paired_seed_pts = paired_seed_pts
+        self.last_paired_seed_ranks = paired_seed_ranks
 
         cand_stats = _compute_seat_stats(
             pts=c_pts, ranks=c_ranks, scores=c_scores, rounds=c_rounds,
