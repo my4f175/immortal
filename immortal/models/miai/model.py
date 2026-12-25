@@ -397,19 +397,22 @@ class MiaiTorchActor(nn.Module):
         layer: int,
         slot_ids: Optional[torch.Tensor],
         valid_len: torch.Tensor,
+        max_vlen: Optional[int] = None,
     ) -> torch.Tensor:
         M, K, H_q, d = q.shape
         H_kv = self.spec.temporal_kv_heads
-        cap = ring.cap
         g = H_q // H_kv
+        L = int(valid_len.max().item()) if max_vlen is None else int(max_vlen)
+        if L == 0:
+            return v_new.unsqueeze(-2).expand(M, K, H_kv, g, d).reshape(M, K, H_q * d)
 
         if slot_ids is None:
-            k_past = ring.k_buf[:, layer].float()
-            v_past = ring.v_buf[:, layer].float()
+            k_past = ring.k_buf[:, layer, :, :, :L, :].float()
+            v_past = ring.v_buf[:, layer, :, :, :L, :].float()
         else:
             s_l = slot_ids.long()
-            k_past = ring.k_buf[s_l, layer].float()
-            v_past = ring.v_buf[s_l, layer].float()
+            k_past = ring.k_buf[s_l, layer, :, :, :L, :].float()
+            v_past = ring.v_buf[s_l, layer, :, :, :L, :].float()
 
         k_all = torch.cat([k_past, k_new.unsqueeze(-2)], dim=-2)
         v_all = torch.cat([v_past, v_new.unsqueeze(-2)], dim=-2)
@@ -417,9 +420,9 @@ class MiaiTorchActor(nn.Module):
         qg = q.view(M, K, H_kv, g, d)
         scores = torch.matmul(qg, k_all.transpose(-1, -2)) * (1.0 / math.sqrt(float(d)))
 
-        past_valid = ring._slot_range.unsqueeze(0) < valid_len.unsqueeze(1)
+        past_valid = ring._slot_range[:L].unsqueeze(0) < valid_len.unsqueeze(1)
         full_valid = torch.cat([past_valid, torch.ones((M, 1), dtype=torch.bool, device=q.device)], dim=1)
-        scores = scores.masked_fill(~full_valid.view(M, 1, 1, 1, cap + 1), -1.0e30)
+        scores = scores.masked_fill(~full_valid.view(M, 1, 1, 1, L + 1), -1.0e30)
 
         attn = F.softmax(scores, dim=-1)
         out = torch.matmul(attn, v_all)
@@ -446,6 +449,7 @@ class MiaiTorchActor(nn.Module):
 
         pos = ring.pos if slot_ids is None else ring.pos[slot_ids.long()]
         valid_len = pos.clamp(max=ring.cap)
+        max_vlen = int(valid_len.max().item()) if M > 0 else 0
 
         angles = pos.float().unsqueeze(-1) * self.temporal_inv_freq.unsqueeze(0)
         rope_cos = torch.cos(angles).view(M, 1, 1, -1)
@@ -492,7 +496,7 @@ class MiaiTorchActor(nn.Module):
                 k_f = k
                 v_f = v
 
-            t_out = self._temporal_gqa_step(q, k_f, v_f, ring, i, slot_ids, valid_len)
+            t_out = self._temporal_gqa_step(q, k_f, v_f, ring, i, slot_ids, valid_len, max_vlen=max_vlen)
             x = x + self._lin(t_out, getattr(self, f"b{i}_tmp_out"))
             x = self._relu2_ffn(x, getattr(self, f"b{i}_mid_f_up"), getattr(self, f"b{i}_mid_f_dn"))
 
