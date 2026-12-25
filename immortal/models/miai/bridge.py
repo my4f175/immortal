@@ -325,8 +325,19 @@ _MIAI_CUDA_MOD = None
 _MIAI_ENGINE_BYTES_GPU: Optional[int] = None
 
 
+def _ensure_cuda_stack_size(min_bytes: int = 32768) -> None:
+    try:
+        cudart = ctypes.CDLL("libcudart.so")
+        cur = ctypes.c_size_t(0)
+        if cudart.cudaDeviceGetLimit(ctypes.byref(cur), 0) == 0 and cur.value < min_bytes:
+            cudart.cudaDeviceSetLimit(0, ctypes.c_size_t(min_bytes))
+    except Exception:
+        pass
+
+
 def _get_miai_cuda_runtime():
     global _MIAI_CUDA_MOD, _MIAI_ENGINE_BYTES_GPU
+    _ensure_cuda_stack_size(32768)
     if _MIAI_CUDA_MOD is None:
         from immortal.cuda.runtime import load_cu_file
 
@@ -373,6 +384,7 @@ class NativeGPUSyncer:
         self.engines = torch.zeros((self._cap, self.engine_bytes), dtype=torch.uint8, device=self.device)
         self.stream_map: Dict[Tuple[int, int], int] = {}
         self.pending_riichi: Dict[Tuple[int, int], int] = {}
+        self._free_rids: List[int] = []
         self._next_ring_idx = 0
 
     def _ensure_capacity(self, needed: int) -> None:
@@ -394,8 +406,11 @@ class NativeGPUSyncer:
             k = (int(sl), int(seat))
             rid = self.stream_map.get(k)
             if rid is None:
-                rid = self._next_ring_idx
-                self._next_ring_idx += 1
+                if self._free_rids:
+                    rid = self._free_rids.pop()
+                else:
+                    rid = self._next_ring_idx
+                    self._next_ring_idx += 1
                 self.stream_map[k] = rid
                 self.pending_riichi[k] = -1
                 new_rids.append(rid)
@@ -417,19 +432,19 @@ class NativeGPUSyncer:
     def reset_slot_ids(self, slot_ids: Optional[torch.Tensor]) -> List[int]:
         if slot_ids is None:
             rids = list(self.stream_map.values())
-            for k in self.pending_riichi:
-                self.pending_riichi[k] = -1
-        else:
-            s_set = set(int(x) for x in slot_ids.detach().cpu().tolist())
-            rids = []
-            for k, rid in self.stream_map.items():
-                if k[0] in s_set:
-                    rids.append(rid)
-                    self.pending_riichi[k] = -1
-        if rids:
-            cnt = len(rids)
-            rids_t = torch.tensor(rids, dtype=torch.int32, device=self.device)
-            self._k_reset((cnt + 127) // 128, 128, self.engines, rids_t, cnt)
+            self.stream_map.clear()
+            self.pending_riichi.clear()
+            self._free_rids.clear()
+            self._next_ring_idx = 0
+            return rids
+        s_set = set(int(x) for x in slot_ids.detach().cpu().tolist())
+        dead_keys = [k for k in self.stream_map if k[0] in s_set]
+        rids: List[int] = []
+        for k in dead_keys:
+            rid = self.stream_map.pop(k)
+            self.pending_riichi.pop(k, None)
+            self._free_rids.append(rid)
+            rids.append(rid)
         return rids
 
     def sync_batch_gpu(

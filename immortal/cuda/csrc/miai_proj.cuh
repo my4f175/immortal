@@ -616,7 +616,7 @@ MIAI_HD inline void compute_reversal_classes(const RiichiTableState& st, int32_t
     }
 }
 
-MIAI_HD inline void project_actor_observation(
+MIAI_HD MIAI_NOINLINE void project_actor_observation(
     const RiichiTableState& st,
     int32_t viewer,
     const PrivateDistanceResult& dist,
@@ -1016,7 +1016,7 @@ MIAI_HD inline void project_actor_observation(
     for (int32_t i = 0; i < 15; ++i) write_slot(reg_row, i, reg_vals[i], reg_off.data());
 }
 
-MIAI_HD inline void compute_legal_mask(
+MIAI_HD MIAI_NOINLINE void compute_legal_mask(
     const RiichiTableState& st,
     int32_t viewer,
     const PrivateDistanceResult& dist,

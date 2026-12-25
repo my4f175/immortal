@@ -9,12 +9,24 @@
 #if !defined(__CUDACC_RTC__)
 #include <cstdint>
 #include <cstddef>
+#elif !defined(IMMORTAL_TYPES_DEFINED)
+#define IMMORTAL_TYPES_DEFINED
+typedef signed char        int8_t;
+typedef unsigned char      uint8_t;
+typedef short              int16_t;
+typedef unsigned short     uint16_t;
+typedef int                int32_t;
+typedef unsigned int       uint32_t;
+typedef long long          int64_t;
+typedef unsigned long long uint64_t;
 #endif
 
 #if defined(__CUDACC__)
 #define MIAI_HD __host__ __device__
+#define MIAI_NOINLINE __noinline__
 #else
 #define MIAI_HD
+#define MIAI_NOINLINE
 #endif
 
 namespace miai_native {
@@ -74,7 +86,7 @@ struct PrivateDistanceResult {
     uint64_t waits_current = 0;
 };
 
-MIAI_HD inline uint64_t compute_wait_mask(const int32_t hand34[34], bool is_3p = false);
+MIAI_HD MIAI_NOINLINE uint64_t compute_wait_mask(const int32_t hand34[34], bool is_3p = false);
 
 
 
@@ -251,7 +263,7 @@ struct PairTail {
     }
 };
 
-struct SuitRows {
+struct alignas(8) SuitRows {
     MiaiArr<MiaiArr<SuitCost, 2>, 5> entries{};
 
     MIAI_HD Rows rows(int rank = 0, int delta = 0) const {
@@ -276,18 +288,18 @@ MIAI_HD inline int st_idx(int c1, int c2, int sets) {
 
 enum class SuitMode { Standard, WithPeikou, WithPeikouAndPinfu };
 
-struct SuitResult {
+struct alignas(8) SuitResult {
     SuitRows normal, duplicate, pinfu;
 };
 
 // Exact physical 9-rank suit DP enforcing target[r] <= cap[r] for all r in 0..8, sets <= max_sets.
 template <SuitMode mode>
-MIAI_HD SuitResult suit_dp(const int hand[9], const int cap[9], int max_sets, bool discard) {
-    struct State {
+MIAI_HD MIAI_NOINLINE SuitResult suit_dp(const int hand[9], const int cap[9], int max_sets, bool discard) {
+    struct alignas(8) State {
         SuitCost any, dup, seq;
     };
     using PairStates = MiaiArr<State, 2>;
-    MiaiArr<PairStates, ST_SIZE> layer[2]{};
+    alignas(8) MiaiArr<PairStates, ST_SIZE> layer[2]{};
     State& start = layer[0][st_idx(0, 0, 0)][0];
     start.any.cost = start.seq.cost = 0;
 
@@ -404,19 +416,19 @@ MIAI_HD bool is_complete_suit(const int hand[9]) {
     if (rem == 1) return false;
     int tmp[9];
     if (rem == 0) {
-        miai_memcpy(tmp, hand, sizeof(tmp));
+        for (int ti = 0; ti < 9; ++ti) tmp[ti] = hand[ti];
         return is_complete_sets(tmp);
     }
     for (int p = 0; p < 9; ++p) {
         if (hand[p] < 2) continue;
-        miai_memcpy(tmp, hand, sizeof(tmp));
+        for (int ti = 0; ti < 9; ++ti) tmp[ti] = hand[ti];
         tmp[p] -= 2;
         if (is_complete_sets(tmp)) return true;
     }
     return false;
 }
 
-MIAI_HD uint64_t compute_wait_mask_capped(const int32_t hand34[34], const int32_t exposed34[34], bool is_3p) {
+MIAI_HD MIAI_NOINLINE uint64_t compute_wait_mask_capped(const int32_t hand34[34], const int32_t exposed34[34], bool is_3p) {
     uint64_t raw = compute_wait_mask(hand34, is_3p);
     if (!raw || !exposed34) return raw;
     uint64_t filtered = 0;
@@ -429,7 +441,7 @@ MIAI_HD uint64_t compute_wait_mask_capped(const int32_t hand34[34], const int32_
 }
 
 
-MIAI_HD inline uint64_t compute_wait_mask(const int32_t hand34[34], bool is_3p) {
+MIAI_HD MIAI_NOINLINE uint64_t compute_wait_mask(const int32_t hand34[34], bool is_3p) {
     int sizes[3] = {0, 0, 0};
     bool valid[3] = {false, false, false};
     for (int s = 0; s < 3; ++s) {
@@ -466,7 +478,7 @@ MIAI_HD inline uint64_t compute_wait_mask(const int32_t hand34[34], bool is_3p) 
             if (honor_bad == 0 && valid[(s + 1) % 3] && valid[(s + 2) % 3] && sizes[s] % 3 != 0 &&
                 suit_heads - (sizes[s] % 3 == 2) + ((sizes[s] + 1) % 3 == 2) + honor_pairs == 1) {
                 int tmp[9];
-                miai_memcpy(tmp, hand34 + 9 * s, sizeof(tmp));
+                for (int ti = 0; ti < 9; ++ti) tmp[ti] = hand34[9 * s + ti];
                 ++tmp[t % 9];
                 normal = is_complete_suit(tmp);
             }
@@ -483,7 +495,7 @@ MIAI_HD inline uint64_t compute_wait_mask(const int32_t hand34[34], bool is_3p) 
     return result;
 }
 
-MIAI_HD inline PrivateDistanceResult compute_private_distances(
+MIAI_HD MIAI_NOINLINE PrivateDistanceResult compute_private_distances(
     const int32_t hand34[34],
     const uint16_t melds[4],
     int32_t meld_count,
@@ -1172,7 +1184,7 @@ MIAI_HD inline PrivateDistanceResult compute_private_distances(
     for (int t = 0; t < 34; ++t) {
         if (hand34[t] > 0 && !(is_3p && t >= 1 && t <= 7)) {
             int cand[34];
-            miai_memcpy(cand, hand34, sizeof(cand));
+            for (int ci = 0; ci < 34; ++ci) cand[ci] = hand34[ci];
             --cand[t];
             out.waits_after_discard[t] = compute_wait_mask_capped(cand, owned.data(), is_3p);
         } else {
