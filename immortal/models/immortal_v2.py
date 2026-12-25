@@ -63,6 +63,9 @@ IMM_V2_MAX_S = IMM_MAX_S          # 104
 IMM_V2_MAX_K = 24                 # Compacted legal action slots (multiple of 8)
 IMM_V2_ACT_FEAT_DIM = 14          # Exact decentralized post-action lookahead features
 IMM_V2_CROSS_REL_BUCKETS = 32     # 0=global, 1=no-tile, 2=seat, 3..25=tile_rel(0..22)
+IMM_V2_MIAI_CELL_VOCAB = 1451     # Exact 4P Miai observation cell vocab (0..1450; 1451=pad)
+IMM_V2_MIAI_KEYS = 39             # 0..33=tiles, 34..37=seats(rel 0..3), 38=register/round
+IMM_V2_MIAI_SLOTS = 72
 
 IMMORTAL_V2_PRESETS: Dict[str, Dict[str, int]] = {
     "small":  {"d_model": 256, "n_layers": 4, "n_dec_layers": 2, "n_heads": 8, "d_ff": 688},
@@ -237,15 +240,38 @@ class ImmortalV2Batch:
     aux_tenpai: Optional[torch.Tensor] = None   # [B, 3] float32
     aux_wait: Optional[torch.Tensor] = None     # [B, 3, 34] float32
     aux_danger: Optional[torch.Tensor] = None   # [B, 3, 34] float32
+    # Optional stateless 39x72 Miai domain features (None when use_miai_feats=False)
+    miai_cells: Optional[torch.Tensor] = None   # [B, 39, 72] int16
 
 
 class ImmortalV2Tokenizer:
     """Reusable GPU buffer pool + warp-parallel CUDA tokenizer with exact post-action lookahead."""
 
-    def __init__(self, max_batch: int = 2048, device: str | torch.device = "cuda"):
+    def __init__(
+        self,
+        max_batch: int = 2048,
+        device: str | torch.device = "cuda",
+        use_miai_feats: bool = False,
+        miai_bot: str = "H",
+    ):
         self.device = torch.device(device)
         self.max_batch = max_batch
+        self.use_miai_feats = bool(use_miai_feats)
+        self.miai_bot = str(miai_bot)
         self._k_tok, self._k_meta = _get_immortal_v2_tok_kernels()
+        self._k_miai = None
+        self._miai_reward = (3, 3, 9, 1)
+        self._miai_cells = None
+        if self.use_miai_feats:
+            from immortal.models.miai.bridge import MIAI_BOT_REWARDS, _get_miai_cuda_runtime
+            mod, _ = _get_miai_cuda_runtime()
+            self._k_miai = mod.kernel("miai_stateless_project_kernel", "pipiiiiipi")
+            self._miai_reward = MIAI_BOT_REWARDS[self.miai_bot]
+            self._miai_cells = torch.empty(
+                (max_batch, IMM_V2_MIAI_KEYS, IMM_V2_MIAI_SLOTS),
+                dtype=torch.int16,
+                device=self.device,
+            )
         _, tables, _ = _get_sim_runtime()
         self._sk, self._hk, self._sv, self._hv = tables
 
@@ -341,6 +367,18 @@ class ImmortalV2Tokenizer:
             E = S_aligned - IMM_V2_FIXED
         S = IMM_V2_FIXED + E
 
+        miai_cells_out = None
+        if self.use_miai_feats:
+            assert self._k_miai is not None and self._miai_cells is not None
+            r0, r1, r2, r3 = self._miai_reward
+            grid_m = (M + 63) // 64
+            self._k_miai(
+                grid_m, 64,
+                env.states, int(env._state_bytes), ids_t, use_ids,
+                r0, r1, r2, r3, self._miai_cells, M,
+            )
+            miai_cells_out = self._miai_cells[:M]
+
         return ImmortalV2Batch(
             round_cat=self.round_cat[:M],
             round_sca=self.round_sca[:M],
@@ -363,6 +401,7 @@ class ImmortalV2Tokenizer:
             aux_tenpai=self.aux_tenpai[:M] if extract_oracle else None,
             aux_wait=self.aux_wait[:M] if extract_oracle else None,
             aux_danger=self.aux_danger[:M] if extract_oracle else None,
+            miai_cells=miai_cells_out,
         )
 
 
@@ -486,17 +525,33 @@ class ImmortalV2Encoder(nn.Module):
         n_heads: int = 8,
         d_ff: int = 688,
         use_oracle: bool = False,
+        use_miai_feats: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
         self.n_layers = n_layers
         self.use_oracle = use_oracle
+        self.use_miai_feats = bool(use_miai_feats)
 
         self.round_emb = GroupTokenEmbedderV2(ROUND_VOCABS, emb_dim=12, num_scalars=2, d_model=d_model)
         self.seat_emb = GroupTokenEmbedderV2(SEAT_VOCABS, emb_dim=12, num_scalars=4, d_model=d_model)
         self.tile_emb = GroupTokenEmbedderV2(TILE_VOCABS, emb_dim=8, num_scalars=0, d_model=d_model)
         self.event_emb = GroupTokenEmbedderV2(EVENT_VOCABS, emb_dim=8, num_scalars=1, d_model=d_model)
         self.type_emb = nn.Parameter(torch.zeros(4, d_model))
+
+        if self.use_miai_feats:
+            self.miai_cell_emb = nn.Embedding(
+                IMM_V2_MIAI_CELL_VOCAB + 1, d_model, padding_idx=IMM_V2_MIAI_CELL_VOCAB
+            )
+            nn.init.normal_(self.miai_cell_emb.weight, mean=0.0, std=0.02)
+            with torch.no_grad():
+                self.miai_cell_emb.weight[IMM_V2_MIAI_CELL_VOCAB].zero_()
+            self.miai_key_emb = nn.Parameter(torch.zeros(IMM_V2_MIAI_KEYS, d_model))
+            self.miai_norm = RMSNormV2(d_model)
+            self.miai_proj = nn.Linear(d_model, d_model, bias=False)
+            nn.init.zeros_(self.miai_proj.weight)
+            self._last_miai_delta_norm: Optional[torch.Tensor] = None
+            self._last_miai_base_norm: Optional[torch.Tensor] = None
 
         if use_oracle:
             self.oracle_tile_proj = nn.Sequential(
@@ -523,11 +578,63 @@ class ImmortalV2Encoder(nn.Module):
             build_tile_relation_table().to(dtype=torch.uint8).reshape(-1).contiguous(),
         )
 
+    @torch.no_grad()
+    def init_miai_embed_from_teacher(self, teacher_cell_w: torch.Tensor, teacher_key_w: torch.Tensor) -> float:
+        """Initialize miai_cell_emb & miai_key_emb via joint uncentered SVD of teacher embeddings.
+
+        Keeps miai_proj.weight strictly zero for lossless warm-start (Step-0 logit diff == 0).
+        Returns the fraction of teacher embedding energy retained in d_model dimensions.
+        """
+        assert self.use_miai_feats, "init_miai_embed_from_teacher requires use_miai_feats=True"
+        cw = teacher_cell_w[:IMM_V2_MIAI_CELL_VOCAB].detach().float().cpu()
+        kw = teacher_key_w[:IMM_V2_MIAI_KEYS].detach().float().cpu()
+        joint = torch.cat([cw, kw], dim=0)  # [1490, D_src]
+        _, S, Vh = torch.linalg.svd(joint, full_matrices=False)
+        k = min(self.d_model, Vh.shape[0])
+        V_proj = Vh[:k].T  # [D_src, k]
+        c_proj = cw @ V_proj
+        k_proj = kw @ V_proj
+        if k < self.d_model:
+            pad_c = torch.zeros((c_proj.shape[0], self.d_model - k), dtype=c_proj.dtype)
+            pad_k = torch.zeros((k_proj.shape[0], self.d_model - k), dtype=k_proj.dtype)
+            c_proj = torch.cat([c_proj, pad_c], dim=-1)
+            k_proj = torch.cat([k_proj, pad_k], dim=-1)
+        dev = self.miai_cell_emb.weight.device
+        dt = self.miai_cell_emb.weight.dtype
+        self.miai_cell_emb.weight[:IMM_V2_MIAI_CELL_VOCAB].copy_(c_proj.to(device=dev, dtype=dt))
+        self.miai_cell_emb.weight[IMM_V2_MIAI_CELL_VOCAB].zero_()
+        self.miai_key_emb.copy_(k_proj.to(device=dev, dtype=dt))
+        self.miai_proj.weight.zero_()
+        retained = float((S[:k].square().sum() / S.square().sum().clamp(min=1e-12)).item())
+        return retained
+
     def forward(self, batch: ImmortalV2Batch) -> torch.Tensor:
         r = self.round_emb(batch.round_cat, batch.round_sca) + self.type_emb[0]
         s = self.seat_emb(batch.seat_cat, batch.seat_sca) + self.type_emb[1]
         t = self.tile_emb(batch.tile_cat, None) + self.type_emb[2]
         e = self.event_emb(batch.event_cat, batch.event_sca) + self.type_emb[3]
+
+        if self.use_miai_feats:
+            assert batch.miai_cells is not None, "ImmortalV2Encoder(use_miai_feats=True) requires batch.miai_cells"
+            B_m = batch.miai_cells.shape[0]
+            c_ids = batch.miai_cells.long()
+            c_ids = torch.where(c_ids >= 0, c_ids, torch.full_like(c_ids, IMM_V2_MIAI_CELL_VOCAB))
+            c_ids = c_ids.clamp(0, IMM_V2_MIAI_CELL_VOCAB)
+            m_sum = F.embedding_bag(
+                c_ids.view(B_m * IMM_V2_MIAI_KEYS, IMM_V2_MIAI_SLOTS),
+                self.miai_cell_emb.weight,
+                mode="sum",
+                padding_idx=IMM_V2_MIAI_CELL_VOCAB,
+            ).view(B_m, IMM_V2_MIAI_KEYS, self.d_model) + self.miai_key_emb.unsqueeze(0)
+            m_delta = self.miai_proj(self.miai_norm(m_sum)).to(r.dtype)
+            with torch.no_grad():
+                base_39 = torch.cat([t, s, r], dim=1)
+                self._last_miai_delta_norm = m_delta.detach().float().norm(dim=-1).mean()
+                self._last_miai_base_norm = base_39.detach().float().norm(dim=-1).mean()
+            # Align Miai rows [0..33]=tiles, [34..37]=seats(rel 0..3), [38]=round/register
+            t = t + m_delta[:, 0:34, :]
+            s = s + m_delta[:, 34:38, :]
+            r = r + m_delta[:, 38:39, :]
 
         if self.use_oracle:
             assert batch.oracle_tile is not None and batch.oracle_seat is not None
@@ -857,9 +964,11 @@ class ImmortalV2Actor(nn.Module):
         v_min: float = -1.5,
         v_max: float = 1.5,
         sigma_ratio: float = 0.75,
+        use_miai_feats: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
+        self.use_miai_feats = bool(use_miai_feats)
         self.n_layers = n_layers
         self.n_dec_layers = n_dec_layers
         self.n_heads = n_heads
@@ -872,7 +981,8 @@ class ImmortalV2Actor(nn.Module):
         self.sigma = sigma_ratio * ((v_max - v_min) / num_bins)
 
         self.backbone = ImmortalV2Encoder(
-            d_model=d_model, n_layers=n_layers, n_heads=n_heads, d_ff=d_ff, use_oracle=False
+            d_model=d_model, n_layers=n_layers, n_heads=n_heads, d_ff=d_ff,
+            use_oracle=False, use_miai_feats=self.use_miai_feats,
         )
         self.opp_head = OpponentModelingHead(d_model=d_model, d_bi=64, inject_opp=inject_opp)
         self.action_decoder = ActionQueryDecoder(
@@ -1054,7 +1164,10 @@ class ImmortalV2Agent:
         self.temperature = temperature
         self.actor = actor.to(device=self.device, dtype=torch.float32)
         self.actor.eval()
-        self.tokenizer = ImmortalV2Tokenizer(max_batch=max_batch, device=self.device)
+        self.tokenizer = ImmortalV2Tokenizer(
+            max_batch=max_batch, device=self.device,
+            use_miai_feats=bool(getattr(actor, 'use_miai_feats', False)),
+        )
 
     def reset_state(self, slot_ids: Optional[torch.Tensor] = None) -> None:
         return None

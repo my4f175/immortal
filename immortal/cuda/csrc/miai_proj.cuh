@@ -1452,7 +1452,8 @@ MIAI_HD inline uint64_t rd_u64(const uint8_t* b, int off) {
 
 MIAI_HD inline void miai_apply_tsumo(
     MiaiStreamEngine& eng, int32_t actor, int32_t t37,
-    int16_t* out_cells, uint8_t* out_masks, int32_t max_frames, int32_t& n_frames
+    int16_t* out_cells, uint8_t* out_masks, int32_t max_frames, int32_t& n_frames,
+    bool do_emit = true
 ) {
     RiichiTableState& st = eng.st;
     close_claim_window(st, eng.viewer, EV_CLOSE_TSUMO, actor);
@@ -1479,7 +1480,7 @@ MIAI_HD inline void miai_apply_tsumo(
     }
     st.turn_kind = was_rinshan ? TURN_RINSHAN : TURN_DRAW;
     st.next_tsumo_is_rinshan = false;
-    miai_engine_emit_frame(eng, out_cells, out_masks, max_frames, n_frames);
+    if (do_emit) miai_engine_emit_frame(eng, out_cells, out_masks, max_frames, n_frames);
 }
 
 MIAI_HD inline void miai_apply_reach_accepted(MiaiStreamEngine& eng, int32_t actor) {
@@ -1495,7 +1496,8 @@ MIAI_HD inline void miai_apply_reach_accepted(MiaiStreamEngine& eng, int32_t act
 
 MIAI_HD inline void miai_apply_dahai(
     MiaiStreamEngine& eng, int32_t actor, int32_t t37, bool tsumogiri, bool riichi_decl,
-    int16_t* out_cells, uint8_t* out_masks, int32_t max_frames, int32_t& n_frames
+    int16_t* out_cells, uint8_t* out_masks, int32_t max_frames, int32_t& n_frames,
+    bool do_emit = true
 ) {
     RiichiTableState& st = eng.st;
     if (riichi_decl) {
@@ -1559,12 +1561,13 @@ MIAI_HD inline void miai_apply_dahai(
             }
         }
     }
-    miai_engine_emit_frame(eng, out_cells, out_masks, max_frames, n_frames);
+    if (do_emit) miai_engine_emit_frame(eng, out_cells, out_masks, max_frames, n_frames);
 }
 
 MIAI_HD inline void miai_apply_meld_event(
     MiaiStreamEngine& eng, uint32_t ev_u32,
-    int16_t* out_cells, uint8_t* out_masks, int32_t max_frames, int32_t& n_frames
+    int16_t* out_cells, uint8_t* out_masks, int32_t max_frames, int32_t& n_frames,
+    bool do_emit = true
 ) {
     RiichiTableState& st = eng.st;
     const int32_t actor = static_cast<int32_t>((ev_u32 >> 2) & 3u);
@@ -1655,7 +1658,7 @@ MIAI_HD inline void miai_apply_meld_event(
         } else {
             st.turn_kind = TURN_CALL;
             st.next_tsumo_is_rinshan = false;
-            miai_engine_emit_frame(eng, out_cells, out_masks, max_frames, n_frames);
+            if (do_emit) miai_engine_emit_frame(eng, out_cells, out_masks, max_frames, n_frames);
         }
         return;
     }
@@ -1711,7 +1714,7 @@ MIAI_HD inline void miai_apply_meld_event(
     st.next_tsumo_is_rinshan = true;
     st.claim_viewer_was_furiten =
         st.seats[eng.viewer].furiten_by_discard || st.seats[eng.viewer].furiten_by_pass;
-    miai_engine_emit_frame(eng, out_cells, out_masks, max_frames, n_frames);
+    if (do_emit) miai_engine_emit_frame(eng, out_cells, out_masks, max_frames, n_frames);
 }
 
 MIAI_HD inline void miai_engine_sync_immortal(
@@ -1868,6 +1871,193 @@ MIAI_HD inline void miai_engine_sync_immortal(
         miai_apply_tsumo(eng, turn_actor, draw_t37, out_cells, out_masks, max_frames, out_n_frames);
         eng.turn_ready_seat = turn_actor;
     }
+}
+
+
+// 100% Stateless single-frame Miai 39x72 observation projection directly from ImmortalEnv TableState.
+// Zero persistent engine memory, zero KV-cache, strictly decentralized (viewer = current_player).
+MIAI_HD inline void miai_stateless_project_immortal(
+    const uint8_t* raw_st,
+    int32_t r0, int32_t r1, int32_t r2, int32_t r3,
+    int16_t* out_cells_39x72
+) {
+    const int32_t viewer = static_cast<int32_t>(raw_st[1328]);  // current_player (0..3)
+    const bool east_only = (raw_st[1344] == 1u);                // round_mode == 1 (east)
+    const int32_t event_cnt = static_cast<int32_t>(rd_u16(raw_st, 1312));
+    const int32_t kyoku_raw = static_cast<int32_t>(raw_st[1318]);
+    const int32_t honba = static_cast<int32_t>(raw_st[1319]);
+    const int32_t kyotaku_now = static_cast<int32_t>(raw_st[1320]);
+    const int32_t dealer = static_cast<int32_t>(raw_st[1321]);
+    const int32_t phase = static_cast<int32_t>(raw_st[1327]);
+    const int32_t turn_actor = static_cast<int32_t>(raw_st[1329]);
+    const int32_t last_draw_tile = static_cast<int32_t>(raw_st[1330]);
+    const bool last_draw_aka = raw_st[1331] != 0u;
+    const uint8_t* wall = raw_st + 984;
+
+    MiaiStreamEngine eng;
+    int32_t reward[4] = {r0, r1, r2, r3};
+    miai_engine_init(eng, viewer, east_only, reward);
+
+    RiichiTableState& st = eng.st;
+    st.players = 4;
+    st.east_only = east_only;
+    st.use_red_fives = true;
+    st.round_wind = miai_min(kyoku_raw >> 2, 2);
+    st.round_num = kyoku_raw & 3;
+    st.dealer = dealer;
+    st.honba = honba;
+
+    int32_t n_paid = 0;
+    int32_t scores_start[4];
+    for (int s = 0; s < 4; ++s) {
+        int32_t sc = rd_i32(raw_st, 72 + s * 4);
+        if (raw_st[1272 + s] > 0u) {
+            sc += 1000;
+            ++n_paid;
+        }
+        scores_start[s] = sc;
+    }
+    st.kyotaku = miai_max(0, kyotaku_now - n_paid);
+    st.live_wall = 70;
+    st.phase = PHASE_TURN;
+    st.focus = dealer;
+    st.turn_kind = TURN_NONE;
+    st.first_turn_uninterrupted = true;
+    st.last_draw = -1;
+    st.claim_tile = -1;
+    st.claim_from = -1;
+    st.won_tile = -1;
+    st.dora_count = 1;
+    for (int i = 0; i < 5; ++i) st.dora_indicators[i] = -1;
+    st.dora_indicators[0] = phys136_to_tile37(wall[4]);
+
+    for (int s = 0; s < 4; ++s) {
+        SeatState& seat = st.seats[s];
+        seat.init_wind = s;
+        seat.seat_wind = (s - dealer + 4) & 3;
+        seat.score = scores_start[s] / 100;
+        seat.concealed = true;
+        seat.nagashi_possible = true;
+        for (int r = 0; r < 4; ++r) seat.reward[r] = reward[r];
+    }
+    const int32_t p_off = (viewer - dealer + 4) & 3;
+    const int32_t h_start = 14 + p_off * 13;
+    for (int k = 0; k < 13; ++k) {
+        const int32_t t37 = phys136_to_tile37(wall[h_start + k]);
+        if (t37 >= 0 && t37 < 37) ++st.seats[viewer].hand37[t37];
+    }
+
+    int32_t dummy_nf = 0;
+    const int32_t open_t37 = (viewer == dealer) ? phys136_to_tile37(wall[66]) : -1;
+    miai_apply_tsumo(eng, dealer, open_t37, nullptr, nullptr, 0, dummy_nf, false);
+    eng.turn_ready_seat = dealer;
+    eng.dora_flipped_cnt = 1;
+
+    for (int32_t ei = 0; ei < event_cnt; ++ei) {
+        const uint32_t ev_u32 = rd_u32(raw_st, 152 + ei * 4);
+        const uint32_t kind = ev_u32 & 3u;
+
+        if (kind == 2u) {
+            const int32_t d_idx = miai_min(eng.dora_flipped_cnt, 4);
+            ++eng.dora_flipped_cnt;
+            if (eng.st.dora_count < 5) {
+                eng.st.dora_indicators[eng.st.dora_count++] = phys136_to_tile37(wall[4 + d_idx * 2]);
+            }
+            eng.st.hide_pending_kan_dora = false;
+            continue;
+        }
+
+        const int32_t ev_seat = static_cast<int32_t>((ev_u32 >> 2) & 3u);
+        if (kind == 0u) {
+            if (eng.pending_riichi_accept >= 0) {
+                miai_apply_reach_accepted(eng, eng.pending_riichi_accept);
+                eng.pending_riichi_accept = -1;
+            }
+            if (eng.turn_ready_seat != ev_seat) {
+                miai_apply_tsumo(eng, ev_seat, -1, nullptr, nullptr, 0, dummy_nf, false);
+                eng.turn_ready_seat = ev_seat;
+            }
+            const int32_t tile = static_cast<int32_t>((ev_u32 >> 4) & 63u);
+            const bool aka = ((ev_u32 >> 10) & 1u) != 0u;
+            const bool tsumogiri = ((ev_u32 >> 11) & 1u) != 0u;
+            const bool riichi_decl = ((ev_u32 >> 12) & 1u) != 0u;
+            miai_apply_dahai(
+                eng, ev_seat, make_tile37(tile, aka), tsumogiri, riichi_decl,
+                nullptr, nullptr, 0, dummy_nf, false
+            );
+            eng.turn_ready_seat = -1;
+            if (riichi_decl) eng.pending_riichi_accept = ev_seat;
+            continue;
+        }
+
+        if (kind == 1u) {
+            const int32_t mtype = static_cast<int32_t>((ev_u32 >> 13) & 7u);
+            if (eng.pending_riichi_accept >= 0) {
+                miai_apply_reach_accepted(eng, eng.pending_riichi_accept);
+                eng.pending_riichi_accept = -1;
+            }
+            if ((mtype == 4 || mtype == 5) && eng.turn_ready_seat != ev_seat) {
+                miai_apply_tsumo(eng, ev_seat, -1, nullptr, nullptr, 0, dummy_nf, false);
+                eng.turn_ready_seat = ev_seat;
+            }
+            miai_apply_meld_event(eng, ev_u32, nullptr, nullptr, 0, dummy_nf, false);
+            eng.turn_ready_seat = (mtype == 1 || mtype == 2) ? ev_seat : -1;
+            continue;
+        }
+    }
+
+    // Apply current viewer draw for both PHASE_TURN (0) and PHASE_RIICHI_DISCARD (1)
+    if ((phase == 0 || phase == 1) && last_draw_tile < 34 && eng.turn_ready_seat != turn_actor) {
+        if (eng.pending_riichi_accept >= 0) {
+            miai_apply_reach_accepted(eng, eng.pending_riichi_accept);
+            eng.pending_riichi_accept = -1;
+        }
+        const int32_t draw_t37 = (viewer == turn_actor) ? make_tile37(last_draw_tile, last_draw_aka) : -1;
+        miai_apply_tsumo(eng, turn_actor, draw_t37, nullptr, nullptr, 0, dummy_nf, false);
+        eng.turn_ready_seat = turn_actor;
+    }
+
+    // Overwrite viewer's exact concealed hand37 directly from TableState.hands[viewer] + hand_aka[viewer]
+    // (100% stateless: never requires tracking past private draws!).
+    SeatState& vs_mut = eng.st.seats[viewer];
+    vs_mut.hand37.fill(0);
+    const uint8_t* h_ptr = raw_st + 1120 + viewer * 34;
+    const uint8_t h_aka = raw_st[1256 + viewer];
+    for (int32_t t = 0; t < 34; ++t) {
+        int32_t cnt = static_cast<int32_t>(h_ptr[t]);
+        if (cnt <= 0) continue;
+        if (t == 4 && (h_aka & 1u)) {
+            vs_mut.hand37[34] = 1;
+            vs_mut.hand37[4] = cnt - 1;
+        } else if (t == 13 && (h_aka & 2u)) {
+            vs_mut.hand37[35] = 1;
+            vs_mut.hand37[13] = cnt - 1;
+        } else if (t == 22 && (h_aka & 4u)) {
+            vs_mut.hand37[36] = 1;
+            vs_mut.hand37[22] = cnt - 1;
+        } else {
+            vs_mut.hand37[t] = cnt;
+        }
+    }
+    // Sync exact furiten flags directly from TableState (furiten_temp at 1280, furiten_riichi at 1284)
+    vs_mut.furiten_by_pass = (raw_st[1280 + viewer] != 0u) || (raw_st[1284 + viewer] != 0u);
+    update_discard_furiten(vs_mut, compute_seat_waits_current(vs_mut));
+    if (eng.st.phase == PHASE_CLAIM_DISCARD) {
+        eng.st.claim_viewer_was_furiten = vs_mut.furiten_by_discard || vs_mut.furiten_by_pass;
+    }
+
+    // Compute exact 16-family DP and project 39x72 cells ONCE for the current state
+    const SeatState& vs = eng.st.seats[viewer];
+    int32_t h34[34];
+    vs.fill_hand34(h34);
+    uint16_t melds[4] = {65535, 65535, 65535, 65535};
+    for (int32_t m = 0; m < vs.meld_count && m < 4; ++m) {
+        melds[m] = vs.melds[m].active ? vs.melds[m].packed : uint16_t(65535);
+    }
+    PrivateDistanceResult dist = compute_private_distances(
+        h34, melds, vs.meld_count, vs.seat_wind, eng.st.round_wind, false, 0
+    );
+    project_actor_observation(eng.st, viewer, dist, out_cells_39x72);
 }
 
 }  // namespace miai_native

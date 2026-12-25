@@ -59,3 +59,21 @@ extern "C" __global__ void miai_sync_immortal_kernel(
     out_n_frames[i] = nf;
     out_ring_reset[i] = rr;
 }
+
+
+extern "C" __global__ void miai_stateless_project_kernel(
+    const uint8_t* env_states,
+    int32_t state_bytes,
+    const int32_t* env_ids,
+    int32_t use_env_ids,
+    int32_t r0, int32_t r1, int32_t r2, int32_t r3,
+    int16_t* out_cells,
+    int32_t M
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= M) return;
+    int32_t b = use_env_ids ? env_ids[i] : i;
+    const uint8_t* st_ptr = env_states + static_cast<size_t>(b) * static_cast<size_t>(state_bytes);
+    int16_t* c_ptr = out_cells + static_cast<size_t>(i) * (39 * 72);
+    miai_native::miai_stateless_project_immortal(st_ptr, r0, r1, r2, r3, c_ptr);
+}
